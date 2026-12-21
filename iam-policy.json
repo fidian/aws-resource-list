@@ -2,7 +2,7 @@
     "Version": "2012-10-17",
     "Statement": [
         {
-            "Sid": "AwsResourceList",
+            "Sid": "AwsResourceListReadOnly",
             "Effect": "Allow",
             "Action": [
                 "acm-pca:ListCertificateAuthorities",
@@ -166,7 +166,6 @@
                 "iam:ListAccountAliases",
                 "iam:ListGroups",
                 "iam:ListInstanceProfiles",
-                "iam:ListMFADevices",
                 "iam:ListOpenIDConnectProviders",
                 "iam:ListPolicies",
                 "iam:ListRoles",
@@ -278,8 +277,6 @@
                 "storagegateway:ListGateways",
                 "storagegateway:ListTapes",
                 "storagegateway:ListVolumes",
-                "sts:AssumeRole",
-                "sts:GetSessionToken",
                 "swf:ListDomains",
                 "transfer:ListServers",
                 "wafv2:ListRuleGroups",

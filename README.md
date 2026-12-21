@@ -57,7 +57,10 @@ It needs Bash 3.2 or newer, [AWS CLI v2](https://aws.amazon.com/cli/) and [`jq`]
 Permissions
 -----------
 
-The calls are all read-only. [`iam-policy.json`](iam-policy.json) allows exactly the actions this script calls. It is about 8 KB, which is too big for one customer managed policy (6,144 characters) but fits as an inline policy on a role (10,240), or it can be split in two. The AWS managed `ReadOnlyAccess` policy also works.
+There are two policies:
+
+* [`iam-policy.json`](iam-policy.json) - read-only. It allows exactly the list, describe and get actions the scan calls (plus `apigateway:GET` and `budgets:ViewBudget`, which are also read-only). Attach it to whatever does the scan: the role you name with `--role` in each target account, or your own user or role when you scan without `--role`. It is about 8 KB, which is too big for one customer managed policy (6,144 characters) but fits as an inline policy on a role (10,240), or it can be split in two. The AWS managed `ReadOnlyAccess` policy also works.
+* [`iam-policy-caller.json`](iam-policy-caller.json) - optional, only for the options that change credentials. Attach it to your own user or role, the one that runs the script. `sts:AssumeRole` is needed for `--role`; replace `ROLE_NAME` with the role's name (and `*` with the account IDs, if you like). `sts:GetSessionToken` and `iam:ListMFADevices` (for your own user only) are needed for `--mfa`. Remove the statements you do not use. The target role's trust policy must also allow you to assume it.
 
 Access denied errors are written to stderr as warnings and the scan continues, so a smaller policy gives a partial list.
 

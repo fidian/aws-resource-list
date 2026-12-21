@@ -1,0 +1,23 @@
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Sid": "AssumeAuditRoleOnlyWithRoleOption",
+            "Effect": "Allow",
+            "Action": "sts:AssumeRole",
+            "Resource": "arn:aws:iam::*:role/ROLE_NAME"
+        },
+        {
+            "Sid": "MfaSessionOnlyWithMfaOption",
+            "Effect": "Allow",
+            "Action": "sts:GetSessionToken",
+            "Resource": "*"
+        },
+        {
+            "Sid": "FindOwnMfaDeviceOnlyWithMfaOption",
+            "Effect": "Allow",
+            "Action": "iam:ListMFADevices",
+            "Resource": "arn:aws:iam::*:user/${aws:username}"
+        }
+    ]
+}
