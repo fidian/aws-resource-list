@@ -4,17 +4,17 @@
 #
 # Bundled packages, in load order:
 #
-#   is 2.0.0
-#     source: https://github.com/bpm-rocks/is/archive/refs/tags/2.0.0.tar.gz
-#     sha256: f4928e0694ca5f8943cbcb8068943d778d61e6673e561a136f34b01c6f43dd6e
+#   is 2.0.1
+#     source: https://github.com/bpm-rocks/is/archive/refs/tags/2.0.1.tar.gz
+#     sha256: 71ea9d3fe034b8fe5089ab0dae6d13aa0376c10bcb1fb7e2d59f55749a67cd45
 #
 #   assign 2.0.0
 #     source: https://github.com/bpm-rocks/assign/archive/refs/tags/2.0.0.tar.gz
 #     sha256: db5b0a09f4450b266c2bd348e6e051c63c5d763e8510d3295edea938bf90fdcd
 #
-#   arg 2.0.0
-#     source: https://github.com/bpm-rocks/arg/archive/refs/tags/2.0.0.tar.gz
-#     sha256: 07cbf47991e97acb9ded892f89a8120eabc2e736075699e25887a82d39ef99b3
+#   arg 2.1.0
+#     source: https://github.com/bpm-rocks/arg/archive/refs/tags/2.1.0.tar.gz
+#     sha256: 4b0d5fc206dc86d7d936e36757d45732c6b6658d4d621b82f340d140a4b40086
 #
 #   sourced 1.0.0
 #     source: https://github.com/bpm-rocks/sourced/archive/refs/tags/1.0.0.tar.gz
@@ -24,9 +24,9 @@
 #     source: https://github.com/bpm-rocks/strict/archive/refs/tags/2.0.0.tar.gz
 #     sha256: cf31678a7e5f89c1dfb1e7cedb5af9174966318ed16e047f1efc0afab6a8e40a
 #
-#   string 2.0.0
-#     source: https://github.com/bpm-rocks/string/archive/refs/tags/2.0.0.tar.gz
-#     sha256: 550bdba3709f3719aa8c42f9bb28c858759a6198a4b64336e488a7b844281b39
+#   string 3.0.0
+#     source: https://github.com/bpm-rocks/string/archive/refs/tags/3.0.0.tar.gz
+#     sha256: 6ccd7a62432336cfc1978aa09484c913b6d1fc6089639340d373e3c05ed3fbdd
 #
 #   parallel 2.0.1
 #     source: https://github.com/bpm-rocks/parallel/archive/refs/tags/2.0.1.tar.gz
@@ -65,7 +65,7 @@
 
 # shellcheck disable=SC1091
 
-# --- bpm bundle: is 2.0.0, libis ---
+# --- bpm bundle: is 2.0.1, libis ---
 #!/usr/bin/env bash
 
 # Internal. Determine if the argument is a plain variable name: a letter or
@@ -80,6 +80,27 @@
 # Returns true (0) for a plain variable name, false (1) otherwise.
 is::_isName() {
     [[ -n "${1-}" && "$1" != [0123456789]* && "$1" != *[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]* ]]
+}
+
+
+# Internal. Write the `declare -p` output for a variable, so the caller can
+# see if it is an array. Run this only in a command substitution: it may
+# assign to the variable. It never fails, so an inherited ERR trap does not
+# run.
+#
+# Bash 4.3's `declare -p` fails for an array that is declared but has no
+# value (`local -a list`). Assigning an empty string makes it an array with
+# one element, so its attributes show. A variable that does not exist
+# becomes a plain variable, which is not an array. The assignment only
+# happens in the command substitution's subshell.
+#
+# $1 - The name to check. It must be a plain variable name.
+#
+# Returns 0.
+is::_declareArrayCheck() {
+    declare -p -- "$1" 2> /dev/null || {
+        printf -v "$1" "%s" "" 2> /dev/null && declare -p -- "$1" 2> /dev/null
+    } || :
 }
 
 
@@ -117,7 +138,12 @@ is::_isName() {
 # Returns false (1) otherwise.
 is::array() {
     is::_isName "${1-}" || return 1
-    [[ "$(declare -p -- "${1-}" 2> /dev/null)" == "declare -"[aA]* ]]
+
+    # The command substitution must not fail: Bash 3.2 and 4.0 run an
+    # inherited ERR trap (`set -E`, as strict mode uses) inside it, which
+    # prints a stack trace with the callers' arguments. See
+    # is::_declareArrayCheck.
+    [[ "$(is::_declareArrayCheck "$1")" == "declare -"[aA]* ]]
 }
 
 
@@ -146,7 +172,9 @@ is::array() {
 # array. Returns false (1) otherwise.
 is::associativeArray() {
     is::_isName "${1-}" || return 1
-    [[ "$(declare -p -- "${1-}" 2> /dev/null)" == "declare -A"* ]]
+
+    # See is::array.
+    [[ "$(is::_declareArrayCheck "$1")" == "declare -A"* ]]
 }
 
 
@@ -419,7 +447,7 @@ assign::value() {
     printf -v "$1" '%s' "${2-}"
 }
 
-# --- bpm bundle: arg 2.0.0, libarg ---
+# --- bpm bundle: arg 2.1.0, libarg ---
 #!/usr/bin/env bash
 #
 # Parse arguments and options. Needs assign and is; bpm loads them first
@@ -486,6 +514,9 @@ arg::getArgument() {
 # $1    - Name of variable that should receive the result.
 # $2-$@ - Command line arguments to parse.  Typically this is `"$@"`.
 #
+# A lone `-` and negative numbers such as `-5` or `-1.5` are arguments, not
+# options. Everything after the first `--` is an argument.
+#
 # Examples
 #
 #   # Any non-option arguments are placed into $arguments.
@@ -494,11 +525,11 @@ arg::getArgument() {
 #
 # Returns 1 if the variable name is invalid.
 arg::getArguments() {
-    local args prefix target
+    local args ended target
 
     args=()
     target=${1-}
-    prefix="-"
+    ended=false
     shift
 
     # The name is passed to "local" and assigned by reference, where an
@@ -508,11 +539,15 @@ arg::getArguments() {
     fi
 
     while [[ $# -gt 0 ]]; do
-        if [[ "${1:0:1}" != "$prefix" ]]; then
+        if $ended; then
             args[${#args[@]}]=$1
         elif [[ "$1" == "--" ]]; then
-            #: Longer than 1 char, so can't ever match.
-            prefix="XX"
+            ended=true
+        # Not an option: anything without a leading hyphen, a lone "-" and
+        # a negative number such as "-5" or "-1.5". Keep in sync with
+        # arg::getOptions.
+        elif [[ "$1" != -?* || ( "$1" != -*[!0-9.]* && "$1" != *.*.* && "$1" == *[0-9]* ) ]]; then
+            args[${#args[@]}]=$1
         fi
 
         shift
@@ -531,7 +566,10 @@ arg::getArguments() {
 # $3-$@ - Arguments to parse.  Typically this is `"$@"`.
 #
 # This splits up single-hyphen options. Thus, if `-abc` goes in, it is treated
-# as `-a` and `-b` and `-c` individually.
+# as `-a` and `-b` and `-c` individually. A short option followed by `=`
+# takes the rest as its value: `-x=ab` sets `-x` to `ab`, and `-ab=c` sets
+# `-a` to `true` and `-b` to `c`. A lone `-` and negative numbers such as
+# `-5` are arguments, so they never match an option.
 #
 # Examples
 #
@@ -548,9 +586,14 @@ arg::getArguments() {
 #   echo "$letterC" # Echos "true"
 #   echo "$letterD" # Echos nothing
 #
+#   # Short option with a value:
+#   # Assuming that -n=5 is passed in ...
+#   arg::getOption count n "$@"
+#   echo "$count" # Echos "5"
+#
 # Returns 1 if the variable name is invalid.
 arg::getOption() {
-    local arg name target returnValue value
+    local arg name options target returnValue value
 
     target=${1-}
     name=${2-}
@@ -569,17 +612,15 @@ arg::getOption() {
     returnValue=""
     arg::safeName name "$name" || return $?
 
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-            --)
-                # End of processing options.
-                break
-                ;;
+    # Only options before "--", without "-" and negative numbers.
+    arg::getOptions options "$@" || return $?
 
+    for arg in ${options[@]+"${options[@]}"}; do
+        case "$arg" in
             --*)
                 #: Long option
                 value=true
-                arg=${1:2}
+                arg=${arg:2}
 
                 if [[ "$arg" == *=* ]]; then
                     value=${arg#*=}
@@ -593,21 +634,30 @@ arg::getOption() {
                 fi
                 ;;
 
-            -*)
-                #: Short option
-                arg="${1:1}"
+            *)
+                #: Short options, possibly grouped. A letter followed by
+                #: "=" takes the rest as its value and ends the group.
+                arg="${arg:1}"
 
-                while [[ -n "$arg" ]]; do
+                while [[ -n "$arg" && "${arg:0:1}" != "=" ]]; do
+                    value=true
+
+                    if [[ "${arg:1:1}" == "=" ]]; then
+                        value=${arg:2}
+                    fi
+
                     if [[ "${arg:0:1}" == "$name" ]]; then
-                        returnValue=true
+                        returnValue=$value
+                    fi
+
+                    if [[ "${arg:1:1}" == "=" ]]; then
+                        break
                     fi
 
                     arg="${arg:1}"
                 done
                 ;;
         esac
-
-        shift
     done
 
     local "$target" && assign::value "$target" "$returnValue"
@@ -622,7 +672,8 @@ arg::getOption() {
 #
 # This does not split up single-hyphen options. That's because the purpose
 # of this function is to simply extract all options from a list of
-# arguments that were passed to a function.
+# arguments that were passed to a function. A lone `-`, negative numbers such
+# as `-5` and everything after `--` are arguments, so they are not included.
 #
 # Examples:
 #
@@ -633,11 +684,10 @@ arg::getOption() {
 #
 # Returns 1 if the variable name is invalid.
 arg::getOptions() {
-    local options prefix target
+    local options target
 
     options=()
     target=${1-}
-    prefix="-"
     shift
 
     # The name is passed to "local" and assigned by reference, where an
@@ -647,13 +697,14 @@ arg::getOptions() {
     fi
 
     while [[ $# -gt 0 ]]; do
-        if [[ "${1:0:1}" == "$prefix" ]]; then
-            if [[ "$1" == "--" ]]; then
-                #: Longer than 1 char, so can't ever match.
-                prefix="XX"
-            else
-                options[${#options[@]}]=$1
-            fi
+        if [[ "$1" == "--" ]]; then
+            #: End of processing options.
+            break
+        # An option starts with a hyphen and is not a lone "-" or a
+        # negative number such as "-5" or "-1.5". Keep in sync with
+        # arg::getArguments.
+        elif [[ "$1" == -?* && ( "$1" == -*[!0-9.]* || "$1" == *.*.* || "$1" != *[0-9]* ) ]]; then
+            options[${#options[@]}]=$1
         fi
 
         shift
@@ -665,7 +716,8 @@ arg::getOptions() {
 
 
 # Confirm that there's a specific number of arguments and that those
-# arguments are not empty. Options are not counted.
+# arguments are not empty. Options are not counted; a lone `-` and negative
+# numbers are arguments, so they are.
 #
 # $1    - Number of elements that are required.
 # $2-$@ - Command line arguments to parse.  Typically this is `"$@"`.
@@ -825,14 +877,17 @@ arg::requireOptionsFailure() {
 # all invalid characters to an underscore and there's no way to determine
 # what the original character was.
 #
-# Some extensive testing was done for `tomdoc.sh` and Bash variable names
-# can have a leading character of `[A-Za-z_]`, while subsequent characters can
-# be `[A-Za-z0-9=_]`.
+# Bash variable names can have a leading character of `[A-Za-z_]`, while
+# subsequent characters can be `[A-Za-z0-9_]`. An invalid leading character,
+# such as a digit, is replaced with an underscore.
 #
 # Examples
 #
 #   arg::safeName fixed "ABC-DEF"
 #   # $fixed is "ABC_DEF"
+#
+#   arg::safeName fixed "--name=x"
+#   # $fixed is "__name_x"
 #
 # Returns 1 if the variable name is invalid.
 arg::safeName() {
@@ -852,7 +907,7 @@ arg::safeName() {
 
     # Quote the match so characters such as "*", "?" and a backslash are
     # replaced literally instead of being used as a pattern.
-    while [[ "$safe" =~ [^A-Za-z0-9=_] ]]; do
+    while [[ "$safe" =~ [^A-Za-z0-9_] ]]; do
         safe=${safe//"${BASH_REMATCH[0]}"/_}
     done
 
@@ -1178,7 +1233,7 @@ strict::run() {
 
 # --- bpm bundle: end of bundled libraries ---
 
-# --- bpm bundle: string 2.0.0, libstring ---
+# --- bpm bundle: string 3.0.0, libstring ---
 #!/usr/bin/env bash
 # String manipulation functions. This file only defines functions; it needs the
 # assign library, which is listed in bpm.ini. `bpm::include string` and
@@ -1387,33 +1442,30 @@ string::toHex() {
 }
 
 
-if [[ "${BASH_VERSINFO[0]}" -gt 4 ]] || [[ "${BASH_VERSINFO[0]}" -eq 4 && "${BASH_VERSINFO[1]}" -ge 2 ]]; then
-    # Converts a string to lowercase. Uses Bash's built-in conversion, which
-    # depends on the current locale (LC_CTYPE); use string::toLowerFallback for
-    # Unicode conversion that does not depend on the locale.
-    #
-    # $1 - Destination variable name.
-    # $2 - String to convert.
-    #
-    # Returns nothing.
-    string::toLower() {
-        local "${1-}" && assign::value "$1" "${2,,}"
-    }
-fi
-
-
-# Converts a string to lowercase. Not locale-aware, but does handle Unicode.
+# Converts ASCII letters in a string to lowercase. Other bytes, including
+# letters outside ASCII such as "Ä", are left unchanged, so the result is the
+# same in every locale and every version of Bash. For Unicode case conversion,
+# use unicase::toLower from the unicase library.
 #
 # $1 - Destination variable name.
 # $2 - String to convert.
 #
+# Examples
+#
+#   string::toLower result "Hello ÄRGER"
+#   # result="hello Ärger"
+#
 # Returns nothing.
-string::toLowerFallback() {
-    local string
+string::toLower() {
+    local LC_ALL=C string
 
-    string=$2
-
-    if [[ "$string" != *[^[:ascii:]]* ]]; then
+    # With LC_ALL=C, Bash 4's conversion changes only ASCII letters, in
+    # every locale (in Turkish locales, "i" and "I" would otherwise become
+    # dotted or dotless letters).
+    if [[ "${BASH_VERSINFO[0]}" -ge 4 ]]; then
+        string=${2,,}
+    else
+        string=$2
         string=${string//A/a}
         string=${string//B/b}
         string=${string//C/c}
@@ -1440,1378 +1492,36 @@ string::toLowerFallback() {
         string=${string//X/x}
         string=${string//Y/y}
         string=${string//Z/z}
-    else
-        string=${string//A/a}
-        string=${string//B/b}
-        string=${string//C/c}
-        string=${string//D/d}
-        string=${string//E/e}
-        string=${string//F/f}
-        string=${string//G/g}
-        string=${string//H/h}
-        string=${string//I/i}
-        string=${string//J/j}
-        string=${string//K/k}
-        string=${string//L/l}
-        string=${string//M/m}
-        string=${string//N/n}
-        string=${string//O/o}
-        string=${string//P/p}
-        string=${string//Q/q}
-        string=${string//R/r}
-        string=${string//S/s}
-        string=${string//T/t}
-        string=${string//U/u}
-        string=${string//V/v}
-        string=${string//W/w}
-        string=${string//X/x}
-        string=${string//Y/y}
-        string=${string//Z/z}
-        string=${string//À/à}
-        string=${string//Á/á}
-        string=${string//Â/â}
-        string=${string//Ã/ã}
-        string=${string//Ä/ä}
-        string=${string//Å/å}
-        string=${string//Æ/æ}
-        string=${string//Ç/ç}
-        string=${string//È/è}
-        string=${string//É/é}
-        string=${string//Ê/ê}
-        string=${string//Ë/ë}
-        string=${string//Ì/ì}
-        string=${string//Í/í}
-        string=${string//Î/î}
-        string=${string//Ï/ï}
-        string=${string//Ð/ð}
-        string=${string//Ñ/ñ}
-        string=${string//Ò/ò}
-        string=${string//Ó/ó}
-        string=${string//Ô/ô}
-        string=${string//Õ/õ}
-        string=${string//Ö/ö}
-        string=${string//Ø/ø}
-        string=${string//Ù/ù}
-        string=${string//Ú/ú}
-        string=${string//Û/û}
-        string=${string//Ü/ü}
-        string=${string//Ý/ý}
-        string=${string//Þ/þ}
-        string=${string//Ā/ā}
-        string=${string//Ă/ă}
-        string=${string//Ą/ą}
-        string=${string//Ć/ć}
-        string=${string//Ĉ/ĉ}
-        string=${string//Ċ/ċ}
-        string=${string//Č/č}
-        string=${string//Ď/ď}
-        string=${string//Đ/đ}
-        string=${string//Ē/ē}
-        string=${string//Ĕ/ĕ}
-        string=${string//Ė/ė}
-        string=${string//Ę/ę}
-        string=${string//Ě/ě}
-        string=${string//Ĝ/ĝ}
-        string=${string//Ğ/ğ}
-        string=${string//Ġ/ġ}
-        string=${string//Ģ/ģ}
-        string=${string//Ĥ/ĥ}
-        string=${string//Ħ/ħ}
-        string=${string//Ĩ/ĩ}
-        string=${string//Ī/ī}
-        string=${string//Ĭ/ĭ}
-        string=${string//Į/į}
-        string=${string//İ/i}
-        string=${string//Ĳ/ĳ}
-        string=${string//Ĵ/ĵ}
-        string=${string//Ķ/ķ}
-        string=${string//Ĺ/ĺ}
-        string=${string//Ļ/ļ}
-        string=${string//Ľ/ľ}
-        string=${string//Ŀ/ŀ}
-        string=${string//Ł/ł}
-        string=${string//Ń/ń}
-        string=${string//Ņ/ņ}
-        string=${string//Ň/ň}
-        string=${string//Ŋ/ŋ}
-        string=${string//Ō/ō}
-        string=${string//Ŏ/ŏ}
-        string=${string//Ő/ő}
-        string=${string//Œ/œ}
-        string=${string//Ŕ/ŕ}
-        string=${string//Ŗ/ŗ}
-        string=${string//Ř/ř}
-        string=${string//Ś/ś}
-        string=${string//Ŝ/ŝ}
-        string=${string//Ş/ş}
-        string=${string//Š/š}
-        string=${string//Ţ/ţ}
-        string=${string//Ť/ť}
-        string=${string//Ŧ/ŧ}
-        string=${string//Ũ/ũ}
-        string=${string//Ū/ū}
-        string=${string//Ŭ/ŭ}
-        string=${string//Ů/ů}
-        string=${string//Ű/ű}
-        string=${string//Ų/ų}
-        string=${string//Ŵ/ŵ}
-        string=${string//Ŷ/ŷ}
-        string=${string//Ÿ/ÿ}
-        string=${string//Ź/ź}
-        string=${string//Ż/ż}
-        string=${string//Ž/ž}
-        string=${string//Ɓ/ɓ}
-        string=${string//Ƃ/ƃ}
-        string=${string//Ƅ/ƅ}
-        string=${string//Ɔ/ɔ}
-        string=${string//Ƈ/ƈ}
-        string=${string//Ɖ/ɖ}
-        string=${string//Ɗ/ɗ}
-        string=${string//Ƌ/ƌ}
-        string=${string//Ǝ/ǝ}
-        string=${string//Ə/ə}
-        string=${string//Ɛ/ɛ}
-        string=${string//Ƒ/ƒ}
-        string=${string//Ɠ/ɠ}
-        string=${string//Ɣ/ɣ}
-        string=${string//Ɩ/ɩ}
-        string=${string//Ɨ/ɨ}
-        string=${string//Ƙ/ƙ}
-        string=${string//Ɯ/ɯ}
-        string=${string//Ɲ/ɲ}
-        string=${string//Ɵ/ɵ}
-        string=${string//Ơ/ơ}
-        string=${string//Ƣ/ƣ}
-        string=${string//Ƥ/ƥ}
-        string=${string//Ʀ/ʀ}
-        string=${string//Ƨ/ƨ}
-        string=${string//Ʃ/ʃ}
-        string=${string//Ƭ/ƭ}
-        string=${string//Ʈ/ʈ}
-        string=${string//Ư/ư}
-        string=${string//Ʊ/ʊ}
-        string=${string//Ʋ/ʋ}
-        string=${string//Ƴ/ƴ}
-        string=${string//Ƶ/ƶ}
-        string=${string//Ʒ/ʒ}
-        string=${string//Ƹ/ƹ}
-        string=${string//Ƽ/ƽ}
-        string=${string//Ǆ/ǆ}
-        string=${string//ǅ/ǆ}
-        string=${string//Ǉ/ǉ}
-        string=${string//ǈ/ǉ}
-        string=${string//Ǌ/ǌ}
-        string=${string//ǋ/ǌ}
-        string=${string//Ǎ/ǎ}
-        string=${string//Ǐ/ǐ}
-        string=${string//Ǒ/ǒ}
-        string=${string//Ǔ/ǔ}
-        string=${string//Ǖ/ǖ}
-        string=${string//Ǘ/ǘ}
-        string=${string//Ǚ/ǚ}
-        string=${string//Ǜ/ǜ}
-        string=${string//Ǟ/ǟ}
-        string=${string//Ǡ/ǡ}
-        string=${string//Ǣ/ǣ}
-        string=${string//Ǥ/ǥ}
-        string=${string//Ǧ/ǧ}
-        string=${string//Ǩ/ǩ}
-        string=${string//Ǫ/ǫ}
-        string=${string//Ǭ/ǭ}
-        string=${string//Ǯ/ǯ}
-        string=${string//Ǳ/ǳ}
-        string=${string//ǲ/ǳ}
-        string=${string//Ǵ/ǵ}
-        string=${string//Ƕ/ƕ}
-        string=${string//Ƿ/ƿ}
-        string=${string//Ǹ/ǹ}
-        string=${string//Ǻ/ǻ}
-        string=${string//Ǽ/ǽ}
-        string=${string//Ǿ/ǿ}
-        string=${string//Ȁ/ȁ}
-        string=${string//Ȃ/ȃ}
-        string=${string//Ȅ/ȅ}
-        string=${string//Ȇ/ȇ}
-        string=${string//Ȉ/ȉ}
-        string=${string//Ȋ/ȋ}
-        string=${string//Ȍ/ȍ}
-        string=${string//Ȏ/ȏ}
-        string=${string//Ȑ/ȑ}
-        string=${string//Ȓ/ȓ}
-        string=${string//Ȕ/ȕ}
-        string=${string//Ȗ/ȗ}
-        string=${string//Ș/ș}
-        string=${string//Ț/ț}
-        string=${string//Ȝ/ȝ}
-        string=${string//Ȟ/ȟ}
-        string=${string//Ƞ/ƞ}
-        string=${string//Ȣ/ȣ}
-        string=${string//Ȥ/ȥ}
-        string=${string//Ȧ/ȧ}
-        string=${string//Ȩ/ȩ}
-        string=${string//Ȫ/ȫ}
-        string=${string//Ȭ/ȭ}
-        string=${string//Ȯ/ȯ}
-        string=${string//Ȱ/ȱ}
-        string=${string//Ȳ/ȳ}
-        string=${string//Ⱥ/ⱥ}
-        string=${string//Ȼ/ȼ}
-        string=${string//Ƚ/ƚ}
-        string=${string//Ⱦ/ⱦ}
-        string=${string//Ɂ/ɂ}
-        string=${string//Ƀ/ƀ}
-        string=${string//Ʉ/ʉ}
-        string=${string//Ʌ/ʌ}
-        string=${string//Ɇ/ɇ}
-        string=${string//Ɉ/ɉ}
-        string=${string//Ɋ/ɋ}
-        string=${string//Ɍ/ɍ}
-        string=${string//Ɏ/ɏ}
-        string=${string//Ͱ/ͱ}
-        string=${string//Ͳ/ͳ}
-        string=${string//Ͷ/ͷ}
-        string=${string//Ϳ/ϳ}
-        string=${string//Ά/ά}
-        string=${string//Έ/έ}
-        string=${string//Ή/ή}
-        string=${string//Ί/ί}
-        string=${string//Ό/ό}
-        string=${string//Ύ/ύ}
-        string=${string//Ώ/ώ}
-        string=${string//Α/α}
-        string=${string//Β/β}
-        string=${string//Γ/γ}
-        string=${string//Δ/δ}
-        string=${string//Ε/ε}
-        string=${string//Ζ/ζ}
-        string=${string//Η/η}
-        string=${string//Θ/θ}
-        string=${string//Ι/ι}
-        string=${string//Κ/κ}
-        string=${string//Λ/λ}
-        string=${string//Μ/μ}
-        string=${string//Ν/ν}
-        string=${string//Ξ/ξ}
-        string=${string//Ο/ο}
-        string=${string//Π/π}
-        string=${string//Ρ/ρ}
-        string=${string//Σ/σ}
-        string=${string//Τ/τ}
-        string=${string//Υ/υ}
-        string=${string//Φ/φ}
-        string=${string//Χ/χ}
-        string=${string//Ψ/ψ}
-        string=${string//Ω/ω}
-        string=${string//Ϊ/ϊ}
-        string=${string//Ϋ/ϋ}
-        string=${string//Ϗ/ϗ}
-        string=${string//Ϙ/ϙ}
-        string=${string//Ϛ/ϛ}
-        string=${string//Ϝ/ϝ}
-        string=${string//Ϟ/ϟ}
-        string=${string//Ϡ/ϡ}
-        string=${string//Ϣ/ϣ}
-        string=${string//Ϥ/ϥ}
-        string=${string//Ϧ/ϧ}
-        string=${string//Ϩ/ϩ}
-        string=${string//Ϫ/ϫ}
-        string=${string//Ϭ/ϭ}
-        string=${string//Ϯ/ϯ}
-        string=${string//ϴ/θ}
-        string=${string//Ϸ/ϸ}
-        string=${string//Ϲ/ϲ}
-        string=${string//Ϻ/ϻ}
-        string=${string//Ͻ/ͻ}
-        string=${string//Ͼ/ͼ}
-        string=${string//Ͽ/ͽ}
-        string=${string//Ѐ/ѐ}
-        string=${string//Ё/ё}
-        string=${string//Ђ/ђ}
-        string=${string//Ѓ/ѓ}
-        string=${string//Є/є}
-        string=${string//Ѕ/ѕ}
-        string=${string//І/і}
-        string=${string//Ї/ї}
-        string=${string//Ј/ј}
-        string=${string//Љ/љ}
-        string=${string//Њ/њ}
-        string=${string//Ћ/ћ}
-        string=${string//Ќ/ќ}
-        string=${string//Ѝ/ѝ}
-        string=${string//Ў/ў}
-        string=${string//Џ/џ}
-        string=${string//А/а}
-        string=${string//Б/б}
-        string=${string//В/в}
-        string=${string//Г/г}
-        string=${string//Д/д}
-        string=${string//Е/е}
-        string=${string//Ж/ж}
-        string=${string//З/з}
-        string=${string//И/и}
-        string=${string//Й/й}
-        string=${string//К/к}
-        string=${string//Л/л}
-        string=${string//М/м}
-        string=${string//Н/н}
-        string=${string//О/о}
-        string=${string//П/п}
-        string=${string//Р/р}
-        string=${string//С/с}
-        string=${string//Т/т}
-        string=${string//У/у}
-        string=${string//Ф/ф}
-        string=${string//Х/х}
-        string=${string//Ц/ц}
-        string=${string//Ч/ч}
-        string=${string//Ш/ш}
-        string=${string//Щ/щ}
-        string=${string//Ъ/ъ}
-        string=${string//Ы/ы}
-        string=${string//Ь/ь}
-        string=${string//Э/э}
-        string=${string//Ю/ю}
-        string=${string//Я/я}
-        string=${string//Ѡ/ѡ}
-        string=${string//Ѣ/ѣ}
-        string=${string//Ѥ/ѥ}
-        string=${string//Ѧ/ѧ}
-        string=${string//Ѩ/ѩ}
-        string=${string//Ѫ/ѫ}
-        string=${string//Ѭ/ѭ}
-        string=${string//Ѯ/ѯ}
-        string=${string//Ѱ/ѱ}
-        string=${string//Ѳ/ѳ}
-        string=${string//Ѵ/ѵ}
-        string=${string//Ѷ/ѷ}
-        string=${string//Ѹ/ѹ}
-        string=${string//Ѻ/ѻ}
-        string=${string//Ѽ/ѽ}
-        string=${string//Ѿ/ѿ}
-        string=${string//Ҁ/ҁ}
-        string=${string//Ҋ/ҋ}
-        string=${string//Ҍ/ҍ}
-        string=${string//Ҏ/ҏ}
-        string=${string//Ґ/ґ}
-        string=${string//Ғ/ғ}
-        string=${string//Ҕ/ҕ}
-        string=${string//Җ/җ}
-        string=${string//Ҙ/ҙ}
-        string=${string//Қ/қ}
-        string=${string//Ҝ/ҝ}
-        string=${string//Ҟ/ҟ}
-        string=${string//Ҡ/ҡ}
-        string=${string//Ң/ң}
-        string=${string//Ҥ/ҥ}
-        string=${string//Ҧ/ҧ}
-        string=${string//Ҩ/ҩ}
-        string=${string//Ҫ/ҫ}
-        string=${string//Ҭ/ҭ}
-        string=${string//Ү/ү}
-        string=${string//Ұ/ұ}
-        string=${string//Ҳ/ҳ}
-        string=${string//Ҵ/ҵ}
-        string=${string//Ҷ/ҷ}
-        string=${string//Ҹ/ҹ}
-        string=${string//Һ/һ}
-        string=${string//Ҽ/ҽ}
-        string=${string//Ҿ/ҿ}
-        string=${string//Ӏ/ӏ}
-        string=${string//Ӂ/ӂ}
-        string=${string//Ӄ/ӄ}
-        string=${string//Ӆ/ӆ}
-        string=${string//Ӈ/ӈ}
-        string=${string//Ӊ/ӊ}
-        string=${string//Ӌ/ӌ}
-        string=${string//Ӎ/ӎ}
-        string=${string//Ӑ/ӑ}
-        string=${string//Ӓ/ӓ}
-        string=${string//Ӕ/ӕ}
-        string=${string//Ӗ/ӗ}
-        string=${string//Ә/ә}
-        string=${string//Ӛ/ӛ}
-        string=${string//Ӝ/ӝ}
-        string=${string//Ӟ/ӟ}
-        string=${string//Ӡ/ӡ}
-        string=${string//Ӣ/ӣ}
-        string=${string//Ӥ/ӥ}
-        string=${string//Ӧ/ӧ}
-        string=${string//Ө/ө}
-        string=${string//Ӫ/ӫ}
-        string=${string//Ӭ/ӭ}
-        string=${string//Ӯ/ӯ}
-        string=${string//Ӱ/ӱ}
-        string=${string//Ӳ/ӳ}
-        string=${string//Ӵ/ӵ}
-        string=${string//Ӷ/ӷ}
-        string=${string//Ӹ/ӹ}
-        string=${string//Ӻ/ӻ}
-        string=${string//Ӽ/ӽ}
-        string=${string//Ӿ/ӿ}
-        string=${string//Ԁ/ԁ}
-        string=${string//Ԃ/ԃ}
-        string=${string//Ԅ/ԅ}
-        string=${string//Ԇ/ԇ}
-        string=${string//Ԉ/ԉ}
-        string=${string//Ԋ/ԋ}
-        string=${string//Ԍ/ԍ}
-        string=${string//Ԏ/ԏ}
-        string=${string//Ԑ/ԑ}
-        string=${string//Ԓ/ԓ}
-        string=${string//Ԕ/ԕ}
-        string=${string//Ԗ/ԗ}
-        string=${string//Ԙ/ԙ}
-        string=${string//Ԛ/ԛ}
-        string=${string//Ԝ/ԝ}
-        string=${string//Ԟ/ԟ}
-        string=${string//Ԡ/ԡ}
-        string=${string//Ԣ/ԣ}
-        string=${string//Ԥ/ԥ}
-        string=${string//Ԧ/ԧ}
-        string=${string//Ԩ/ԩ}
-        string=${string//Ԫ/ԫ}
-        string=${string//Ԭ/ԭ}
-        string=${string//Ԯ/ԯ}
-        string=${string//Ա/ա}
-        string=${string//Բ/բ}
-        string=${string//Գ/գ}
-        string=${string//Դ/դ}
-        string=${string//Ե/ե}
-        string=${string//Զ/զ}
-        string=${string//Է/է}
-        string=${string//Ը/ը}
-        string=${string//Թ/թ}
-        string=${string//Ժ/ժ}
-        string=${string//Ի/ի}
-        string=${string//Լ/լ}
-        string=${string//Խ/խ}
-        string=${string//Ծ/ծ}
-        string=${string//Կ/կ}
-        string=${string//Հ/հ}
-        string=${string//Ձ/ձ}
-        string=${string//Ղ/ղ}
-        string=${string//Ճ/ճ}
-        string=${string//Մ/մ}
-        string=${string//Յ/յ}
-        string=${string//Ն/ն}
-        string=${string//Շ/շ}
-        string=${string//Ո/ո}
-        string=${string//Չ/չ}
-        string=${string//Պ/պ}
-        string=${string//Ջ/ջ}
-        string=${string//Ռ/ռ}
-        string=${string//Ս/ս}
-        string=${string//Վ/վ}
-        string=${string//Տ/տ}
-        string=${string//Ր/ր}
-        string=${string//Ց/ց}
-        string=${string//Ւ/ւ}
-        string=${string//Փ/փ}
-        string=${string//Ք/ք}
-        string=${string//Օ/օ}
-        string=${string//Ֆ/ֆ}
-        string=${string//Ⴀ/ⴀ}
-        string=${string//Ⴁ/ⴁ}
-        string=${string//Ⴂ/ⴂ}
-        string=${string//Ⴃ/ⴃ}
-        string=${string//Ⴄ/ⴄ}
-        string=${string//Ⴅ/ⴅ}
-        string=${string//Ⴆ/ⴆ}
-        string=${string//Ⴇ/ⴇ}
-        string=${string//Ⴈ/ⴈ}
-        string=${string//Ⴉ/ⴉ}
-        string=${string//Ⴊ/ⴊ}
-        string=${string//Ⴋ/ⴋ}
-        string=${string//Ⴌ/ⴌ}
-        string=${string//Ⴍ/ⴍ}
-        string=${string//Ⴎ/ⴎ}
-        string=${string//Ⴏ/ⴏ}
-        string=${string//Ⴐ/ⴐ}
-        string=${string//Ⴑ/ⴑ}
-        string=${string//Ⴒ/ⴒ}
-        string=${string//Ⴓ/ⴓ}
-        string=${string//Ⴔ/ⴔ}
-        string=${string//Ⴕ/ⴕ}
-        string=${string//Ⴖ/ⴖ}
-        string=${string//Ⴗ/ⴗ}
-        string=${string//Ⴘ/ⴘ}
-        string=${string//Ⴙ/ⴙ}
-        string=${string//Ⴚ/ⴚ}
-        string=${string//Ⴛ/ⴛ}
-        string=${string//Ⴜ/ⴜ}
-        string=${string//Ⴝ/ⴝ}
-        string=${string//Ⴞ/ⴞ}
-        string=${string//Ⴟ/ⴟ}
-        string=${string//Ⴠ/ⴠ}
-        string=${string//Ⴡ/ⴡ}
-        string=${string//Ⴢ/ⴢ}
-        string=${string//Ⴣ/ⴣ}
-        string=${string//Ⴤ/ⴤ}
-        string=${string//Ⴥ/ⴥ}
-        string=${string//Ⴧ/ⴧ}
-        string=${string//Ⴭ/ⴭ}
-        string=${string//Ꭰ/ꭰ}
-        string=${string//Ꭱ/ꭱ}
-        string=${string//Ꭲ/ꭲ}
-        string=${string//Ꭳ/ꭳ}
-        string=${string//Ꭴ/ꭴ}
-        string=${string//Ꭵ/ꭵ}
-        string=${string//Ꭶ/ꭶ}
-        string=${string//Ꭷ/ꭷ}
-        string=${string//Ꭸ/ꭸ}
-        string=${string//Ꭹ/ꭹ}
-        string=${string//Ꭺ/ꭺ}
-        string=${string//Ꭻ/ꭻ}
-        string=${string//Ꭼ/ꭼ}
-        string=${string//Ꭽ/ꭽ}
-        string=${string//Ꭾ/ꭾ}
-        string=${string//Ꭿ/ꭿ}
-        string=${string//Ꮀ/ꮀ}
-        string=${string//Ꮁ/ꮁ}
-        string=${string//Ꮂ/ꮂ}
-        string=${string//Ꮃ/ꮃ}
-        string=${string//Ꮄ/ꮄ}
-        string=${string//Ꮅ/ꮅ}
-        string=${string//Ꮆ/ꮆ}
-        string=${string//Ꮇ/ꮇ}
-        string=${string//Ꮈ/ꮈ}
-        string=${string//Ꮉ/ꮉ}
-        string=${string//Ꮊ/ꮊ}
-        string=${string//Ꮋ/ꮋ}
-        string=${string//Ꮌ/ꮌ}
-        string=${string//Ꮍ/ꮍ}
-        string=${string//Ꮎ/ꮎ}
-        string=${string//Ꮏ/ꮏ}
-        string=${string//Ꮐ/ꮐ}
-        string=${string//Ꮑ/ꮑ}
-        string=${string//Ꮒ/ꮒ}
-        string=${string//Ꮓ/ꮓ}
-        string=${string//Ꮔ/ꮔ}
-        string=${string//Ꮕ/ꮕ}
-        string=${string//Ꮖ/ꮖ}
-        string=${string//Ꮗ/ꮗ}
-        string=${string//Ꮘ/ꮘ}
-        string=${string//Ꮙ/ꮙ}
-        string=${string//Ꮚ/ꮚ}
-        string=${string//Ꮛ/ꮛ}
-        string=${string//Ꮜ/ꮜ}
-        string=${string//Ꮝ/ꮝ}
-        string=${string//Ꮞ/ꮞ}
-        string=${string//Ꮟ/ꮟ}
-        string=${string//Ꮠ/ꮠ}
-        string=${string//Ꮡ/ꮡ}
-        string=${string//Ꮢ/ꮢ}
-        string=${string//Ꮣ/ꮣ}
-        string=${string//Ꮤ/ꮤ}
-        string=${string//Ꮥ/ꮥ}
-        string=${string//Ꮦ/ꮦ}
-        string=${string//Ꮧ/ꮧ}
-        string=${string//Ꮨ/ꮨ}
-        string=${string//Ꮩ/ꮩ}
-        string=${string//Ꮪ/ꮪ}
-        string=${string//Ꮫ/ꮫ}
-        string=${string//Ꮬ/ꮬ}
-        string=${string//Ꮭ/ꮭ}
-        string=${string//Ꮮ/ꮮ}
-        string=${string//Ꮯ/ꮯ}
-        string=${string//Ꮰ/ꮰ}
-        string=${string//Ꮱ/ꮱ}
-        string=${string//Ꮲ/ꮲ}
-        string=${string//Ꮳ/ꮳ}
-        string=${string//Ꮴ/ꮴ}
-        string=${string//Ꮵ/ꮵ}
-        string=${string//Ꮶ/ꮶ}
-        string=${string//Ꮷ/ꮷ}
-        string=${string//Ꮸ/ꮸ}
-        string=${string//Ꮹ/ꮹ}
-        string=${string//Ꮺ/ꮺ}
-        string=${string//Ꮻ/ꮻ}
-        string=${string//Ꮼ/ꮼ}
-        string=${string//Ꮽ/ꮽ}
-        string=${string//Ꮾ/ꮾ}
-        string=${string//Ꮿ/ꮿ}
-        string=${string//Ᏸ/ᏸ}
-        string=${string//Ᏹ/ᏹ}
-        string=${string//Ᏺ/ᏺ}
-        string=${string//Ᏻ/ᏻ}
-        string=${string//Ᏼ/ᏼ}
-        string=${string//Ᏽ/ᏽ}
-        string=${string//Ḁ/ḁ}
-        string=${string//Ḃ/ḃ}
-        string=${string//Ḅ/ḅ}
-        string=${string//Ḇ/ḇ}
-        string=${string//Ḉ/ḉ}
-        string=${string//Ḋ/ḋ}
-        string=${string//Ḍ/ḍ}
-        string=${string//Ḏ/ḏ}
-        string=${string//Ḑ/ḑ}
-        string=${string//Ḓ/ḓ}
-        string=${string//Ḕ/ḕ}
-        string=${string//Ḗ/ḗ}
-        string=${string//Ḙ/ḙ}
-        string=${string//Ḛ/ḛ}
-        string=${string//Ḝ/ḝ}
-        string=${string//Ḟ/ḟ}
-        string=${string//Ḡ/ḡ}
-        string=${string//Ḣ/ḣ}
-        string=${string//Ḥ/ḥ}
-        string=${string//Ḧ/ḧ}
-        string=${string//Ḩ/ḩ}
-        string=${string//Ḫ/ḫ}
-        string=${string//Ḭ/ḭ}
-        string=${string//Ḯ/ḯ}
-        string=${string//Ḱ/ḱ}
-        string=${string//Ḳ/ḳ}
-        string=${string//Ḵ/ḵ}
-        string=${string//Ḷ/ḷ}
-        string=${string//Ḹ/ḹ}
-        string=${string//Ḻ/ḻ}
-        string=${string//Ḽ/ḽ}
-        string=${string//Ḿ/ḿ}
-        string=${string//Ṁ/ṁ}
-        string=${string//Ṃ/ṃ}
-        string=${string//Ṅ/ṅ}
-        string=${string//Ṇ/ṇ}
-        string=${string//Ṉ/ṉ}
-        string=${string//Ṋ/ṋ}
-        string=${string//Ṍ/ṍ}
-        string=${string//Ṏ/ṏ}
-        string=${string//Ṑ/ṑ}
-        string=${string//Ṓ/ṓ}
-        string=${string//Ṕ/ṕ}
-        string=${string//Ṗ/ṗ}
-        string=${string//Ṙ/ṙ}
-        string=${string//Ṛ/ṛ}
-        string=${string//Ṝ/ṝ}
-        string=${string//Ṟ/ṟ}
-        string=${string//Ṡ/ṡ}
-        string=${string//Ṣ/ṣ}
-        string=${string//Ṥ/ṥ}
-        string=${string//Ṧ/ṧ}
-        string=${string//Ṩ/ṩ}
-        string=${string//Ṫ/ṫ}
-        string=${string//Ṭ/ṭ}
-        string=${string//Ṯ/ṯ}
-        string=${string//Ṱ/ṱ}
-        string=${string//Ṳ/ṳ}
-        string=${string//Ṵ/ṵ}
-        string=${string//Ṷ/ṷ}
-        string=${string//Ṹ/ṹ}
-        string=${string//Ṻ/ṻ}
-        string=${string//Ṽ/ṽ}
-        string=${string//Ṿ/ṿ}
-        string=${string//Ẁ/ẁ}
-        string=${string//Ẃ/ẃ}
-        string=${string//Ẅ/ẅ}
-        string=${string//Ẇ/ẇ}
-        string=${string//Ẉ/ẉ}
-        string=${string//Ẋ/ẋ}
-        string=${string//Ẍ/ẍ}
-        string=${string//Ẏ/ẏ}
-        string=${string//Ẑ/ẑ}
-        string=${string//Ẓ/ẓ}
-        string=${string//Ẕ/ẕ}
-        string=${string//ẞ/ß}
-        string=${string//Ạ/ạ}
-        string=${string//Ả/ả}
-        string=${string//Ấ/ấ}
-        string=${string//Ầ/ầ}
-        string=${string//Ẩ/ẩ}
-        string=${string//Ẫ/ẫ}
-        string=${string//Ậ/ậ}
-        string=${string//Ắ/ắ}
-        string=${string//Ằ/ằ}
-        string=${string//Ẳ/ẳ}
-        string=${string//Ẵ/ẵ}
-        string=${string//Ặ/ặ}
-        string=${string//Ẹ/ẹ}
-        string=${string//Ẻ/ẻ}
-        string=${string//Ẽ/ẽ}
-        string=${string//Ế/ế}
-        string=${string//Ề/ề}
-        string=${string//Ể/ể}
-        string=${string//Ễ/ễ}
-        string=${string//Ệ/ệ}
-        string=${string//Ỉ/ỉ}
-        string=${string//Ị/ị}
-        string=${string//Ọ/ọ}
-        string=${string//Ỏ/ỏ}
-        string=${string//Ố/ố}
-        string=${string//Ồ/ồ}
-        string=${string//Ổ/ổ}
-        string=${string//Ỗ/ỗ}
-        string=${string//Ộ/ộ}
-        string=${string//Ớ/ớ}
-        string=${string//Ờ/ờ}
-        string=${string//Ở/ở}
-        string=${string//Ỡ/ỡ}
-        string=${string//Ợ/ợ}
-        string=${string//Ụ/ụ}
-        string=${string//Ủ/ủ}
-        string=${string//Ứ/ứ}
-        string=${string//Ừ/ừ}
-        string=${string//Ử/ử}
-        string=${string//Ữ/ữ}
-        string=${string//Ự/ự}
-        string=${string//Ỳ/ỳ}
-        string=${string//Ỵ/ỵ}
-        string=${string//Ỷ/ỷ}
-        string=${string//Ỹ/ỹ}
-        string=${string//Ỻ/ỻ}
-        string=${string//Ỽ/ỽ}
-        string=${string//Ỿ/ỿ}
-        string=${string//Ἀ/ἀ}
-        string=${string//Ἁ/ἁ}
-        string=${string//Ἂ/ἂ}
-        string=${string//Ἃ/ἃ}
-        string=${string//Ἄ/ἄ}
-        string=${string//Ἅ/ἅ}
-        string=${string//Ἆ/ἆ}
-        string=${string//Ἇ/ἇ}
-        string=${string//Ἐ/ἐ}
-        string=${string//Ἑ/ἑ}
-        string=${string//Ἒ/ἒ}
-        string=${string//Ἓ/ἓ}
-        string=${string//Ἔ/ἔ}
-        string=${string//Ἕ/ἕ}
-        string=${string//Ἠ/ἠ}
-        string=${string//Ἡ/ἡ}
-        string=${string//Ἢ/ἢ}
-        string=${string//Ἣ/ἣ}
-        string=${string//Ἤ/ἤ}
-        string=${string//Ἥ/ἥ}
-        string=${string//Ἦ/ἦ}
-        string=${string//Ἧ/ἧ}
-        string=${string//Ἰ/ἰ}
-        string=${string//Ἱ/ἱ}
-        string=${string//Ἲ/ἲ}
-        string=${string//Ἳ/ἳ}
-        string=${string//Ἴ/ἴ}
-        string=${string//Ἵ/ἵ}
-        string=${string//Ἶ/ἶ}
-        string=${string//Ἷ/ἷ}
-        string=${string//Ὀ/ὀ}
-        string=${string//Ὁ/ὁ}
-        string=${string//Ὂ/ὂ}
-        string=${string//Ὃ/ὃ}
-        string=${string//Ὄ/ὄ}
-        string=${string//Ὅ/ὅ}
-        string=${string//Ὑ/ὑ}
-        string=${string//Ὓ/ὓ}
-        string=${string//Ὕ/ὕ}
-        string=${string//Ὗ/ὗ}
-        string=${string//Ὠ/ὠ}
-        string=${string//Ὡ/ὡ}
-        string=${string//Ὢ/ὢ}
-        string=${string//Ὣ/ὣ}
-        string=${string//Ὤ/ὤ}
-        string=${string//Ὥ/ὥ}
-        string=${string//Ὦ/ὦ}
-        string=${string//Ὧ/ὧ}
-        string=${string//ᾈ/ᾀ}
-        string=${string//ᾉ/ᾁ}
-        string=${string//ᾊ/ᾂ}
-        string=${string//ᾋ/ᾃ}
-        string=${string//ᾌ/ᾄ}
-        string=${string//ᾍ/ᾅ}
-        string=${string//ᾎ/ᾆ}
-        string=${string//ᾏ/ᾇ}
-        string=${string//ᾘ/ᾐ}
-        string=${string//ᾙ/ᾑ}
-        string=${string//ᾚ/ᾒ}
-        string=${string//ᾛ/ᾓ}
-        string=${string//ᾜ/ᾔ}
-        string=${string//ᾝ/ᾕ}
-        string=${string//ᾞ/ᾖ}
-        string=${string//ᾟ/ᾗ}
-        string=${string//ᾨ/ᾠ}
-        string=${string//ᾩ/ᾡ}
-        string=${string//ᾪ/ᾢ}
-        string=${string//ᾫ/ᾣ}
-        string=${string//ᾬ/ᾤ}
-        string=${string//ᾭ/ᾥ}
-        string=${string//ᾮ/ᾦ}
-        string=${string//ᾯ/ᾧ}
-        string=${string//Ᾰ/ᾰ}
-        string=${string//Ᾱ/ᾱ}
-        string=${string//Ὰ/ὰ}
-        string=${string//Ά/ά}
-        string=${string//ᾼ/ᾳ}
-        string=${string//Ὲ/ὲ}
-        string=${string//Έ/έ}
-        string=${string//Ὴ/ὴ}
-        string=${string//Ή/ή}
-        string=${string//ῌ/ῃ}
-        string=${string//Ῐ/ῐ}
-        string=${string//Ῑ/ῑ}
-        string=${string//Ὶ/ὶ}
-        string=${string//Ί/ί}
-        string=${string//Ῠ/ῠ}
-        string=${string//Ῡ/ῡ}
-        string=${string//Ὺ/ὺ}
-        string=${string//Ύ/ύ}
-        string=${string//Ῥ/ῥ}
-        string=${string//Ὸ/ὸ}
-        string=${string//Ό/ό}
-        string=${string//Ὼ/ὼ}
-        string=${string//Ώ/ώ}
-        string=${string//ῼ/ῳ}
-        string=${string//Ω/ω}
-        string=${string//K/k}
-        string=${string//Å/å}
-        string=${string//Ⅎ/ⅎ}
-        string=${string//Ⅰ/ⅰ}
-        string=${string//Ⅱ/ⅱ}
-        string=${string//Ⅲ/ⅲ}
-        string=${string//Ⅳ/ⅳ}
-        string=${string//Ⅴ/ⅴ}
-        string=${string//Ⅵ/ⅵ}
-        string=${string//Ⅶ/ⅶ}
-        string=${string//Ⅷ/ⅷ}
-        string=${string//Ⅸ/ⅸ}
-        string=${string//Ⅹ/ⅹ}
-        string=${string//Ⅺ/ⅺ}
-        string=${string//Ⅻ/ⅻ}
-        string=${string//Ⅼ/ⅼ}
-        string=${string//Ⅽ/ⅽ}
-        string=${string//Ⅾ/ⅾ}
-        string=${string//Ⅿ/ⅿ}
-        string=${string//Ↄ/ↄ}
-        string=${string//Ⓐ/ⓐ}
-        string=${string//Ⓑ/ⓑ}
-        string=${string//Ⓒ/ⓒ}
-        string=${string//Ⓓ/ⓓ}
-        string=${string//Ⓔ/ⓔ}
-        string=${string//Ⓕ/ⓕ}
-        string=${string//Ⓖ/ⓖ}
-        string=${string//Ⓗ/ⓗ}
-        string=${string//Ⓘ/ⓘ}
-        string=${string//Ⓙ/ⓙ}
-        string=${string//Ⓚ/ⓚ}
-        string=${string//Ⓛ/ⓛ}
-        string=${string//Ⓜ/ⓜ}
-        string=${string//Ⓝ/ⓝ}
-        string=${string//Ⓞ/ⓞ}
-        string=${string//Ⓟ/ⓟ}
-        string=${string//Ⓠ/ⓠ}
-        string=${string//Ⓡ/ⓡ}
-        string=${string//Ⓢ/ⓢ}
-        string=${string//Ⓣ/ⓣ}
-        string=${string//Ⓤ/ⓤ}
-        string=${string//Ⓥ/ⓥ}
-        string=${string//Ⓦ/ⓦ}
-        string=${string//Ⓧ/ⓧ}
-        string=${string//Ⓨ/ⓨ}
-        string=${string//Ⓩ/ⓩ}
-        string=${string//Ⰰ/ⰰ}
-        string=${string//Ⰱ/ⰱ}
-        string=${string//Ⰲ/ⰲ}
-        string=${string//Ⰳ/ⰳ}
-        string=${string//Ⰴ/ⰴ}
-        string=${string//Ⰵ/ⰵ}
-        string=${string//Ⰶ/ⰶ}
-        string=${string//Ⰷ/ⰷ}
-        string=${string//Ⰸ/ⰸ}
-        string=${string//Ⰹ/ⰹ}
-        string=${string//Ⰺ/ⰺ}
-        string=${string//Ⰻ/ⰻ}
-        string=${string//Ⰼ/ⰼ}
-        string=${string//Ⰽ/ⰽ}
-        string=${string//Ⰾ/ⰾ}
-        string=${string//Ⰿ/ⰿ}
-        string=${string//Ⱀ/ⱀ}
-        string=${string//Ⱁ/ⱁ}
-        string=${string//Ⱂ/ⱂ}
-        string=${string//Ⱃ/ⱃ}
-        string=${string//Ⱄ/ⱄ}
-        string=${string//Ⱅ/ⱅ}
-        string=${string//Ⱆ/ⱆ}
-        string=${string//Ⱇ/ⱇ}
-        string=${string//Ⱈ/ⱈ}
-        string=${string//Ⱉ/ⱉ}
-        string=${string//Ⱊ/ⱊ}
-        string=${string//Ⱋ/ⱋ}
-        string=${string//Ⱌ/ⱌ}
-        string=${string//Ⱍ/ⱍ}
-        string=${string//Ⱎ/ⱎ}
-        string=${string//Ⱏ/ⱏ}
-        string=${string//Ⱐ/ⱐ}
-        string=${string//Ⱑ/ⱑ}
-        string=${string//Ⱒ/ⱒ}
-        string=${string//Ⱓ/ⱓ}
-        string=${string//Ⱔ/ⱔ}
-        string=${string//Ⱕ/ⱕ}
-        string=${string//Ⱖ/ⱖ}
-        string=${string//Ⱗ/ⱗ}
-        string=${string//Ⱘ/ⱘ}
-        string=${string//Ⱙ/ⱙ}
-        string=${string//Ⱚ/ⱚ}
-        string=${string//Ⱛ/ⱛ}
-        string=${string//Ⱜ/ⱜ}
-        string=${string//Ⱝ/ⱝ}
-        string=${string//Ⱞ/ⱞ}
-        string=${string//Ⱡ/ⱡ}
-        string=${string//Ɫ/ɫ}
-        string=${string//Ᵽ/ᵽ}
-        string=${string//Ɽ/ɽ}
-        string=${string//Ⱨ/ⱨ}
-        string=${string//Ⱪ/ⱪ}
-        string=${string//Ⱬ/ⱬ}
-        string=${string//Ɑ/ɑ}
-        string=${string//Ɱ/ɱ}
-        string=${string//Ɐ/ɐ}
-        string=${string//Ɒ/ɒ}
-        string=${string//Ⱳ/ⱳ}
-        string=${string//Ⱶ/ⱶ}
-        string=${string//Ȿ/ȿ}
-        string=${string//Ɀ/ɀ}
-        string=${string//Ⲁ/ⲁ}
-        string=${string//Ⲃ/ⲃ}
-        string=${string//Ⲅ/ⲅ}
-        string=${string//Ⲇ/ⲇ}
-        string=${string//Ⲉ/ⲉ}
-        string=${string//Ⲋ/ⲋ}
-        string=${string//Ⲍ/ⲍ}
-        string=${string//Ⲏ/ⲏ}
-        string=${string//Ⲑ/ⲑ}
-        string=${string//Ⲓ/ⲓ}
-        string=${string//Ⲕ/ⲕ}
-        string=${string//Ⲗ/ⲗ}
-        string=${string//Ⲙ/ⲙ}
-        string=${string//Ⲛ/ⲛ}
-        string=${string//Ⲝ/ⲝ}
-        string=${string//Ⲟ/ⲟ}
-        string=${string//Ⲡ/ⲡ}
-        string=${string//Ⲣ/ⲣ}
-        string=${string//Ⲥ/ⲥ}
-        string=${string//Ⲧ/ⲧ}
-        string=${string//Ⲩ/ⲩ}
-        string=${string//Ⲫ/ⲫ}
-        string=${string//Ⲭ/ⲭ}
-        string=${string//Ⲯ/ⲯ}
-        string=${string//Ⲱ/ⲱ}
-        string=${string//Ⲳ/ⲳ}
-        string=${string//Ⲵ/ⲵ}
-        string=${string//Ⲷ/ⲷ}
-        string=${string//Ⲹ/ⲹ}
-        string=${string//Ⲻ/ⲻ}
-        string=${string//Ⲽ/ⲽ}
-        string=${string//Ⲿ/ⲿ}
-        string=${string//Ⳁ/ⳁ}
-        string=${string//Ⳃ/ⳃ}
-        string=${string//Ⳅ/ⳅ}
-        string=${string//Ⳇ/ⳇ}
-        string=${string//Ⳉ/ⳉ}
-        string=${string//Ⳋ/ⳋ}
-        string=${string//Ⳍ/ⳍ}
-        string=${string//Ⳏ/ⳏ}
-        string=${string//Ⳑ/ⳑ}
-        string=${string//Ⳓ/ⳓ}
-        string=${string//Ⳕ/ⳕ}
-        string=${string//Ⳗ/ⳗ}
-        string=${string//Ⳙ/ⳙ}
-        string=${string//Ⳛ/ⳛ}
-        string=${string//Ⳝ/ⳝ}
-        string=${string//Ⳟ/ⳟ}
-        string=${string//Ⳡ/ⳡ}
-        string=${string//Ⳣ/ⳣ}
-        string=${string//Ⳬ/ⳬ}
-        string=${string//Ⳮ/ⳮ}
-        string=${string//Ⳳ/ⳳ}
-        string=${string//Ꙁ/ꙁ}
-        string=${string//Ꙃ/ꙃ}
-        string=${string//Ꙅ/ꙅ}
-        string=${string//Ꙇ/ꙇ}
-        string=${string//Ꙉ/ꙉ}
-        string=${string//Ꙋ/ꙋ}
-        string=${string//Ꙍ/ꙍ}
-        string=${string//Ꙏ/ꙏ}
-        string=${string//Ꙑ/ꙑ}
-        string=${string//Ꙓ/ꙓ}
-        string=${string//Ꙕ/ꙕ}
-        string=${string//Ꙗ/ꙗ}
-        string=${string//Ꙙ/ꙙ}
-        string=${string//Ꙛ/ꙛ}
-        string=${string//Ꙝ/ꙝ}
-        string=${string//Ꙟ/ꙟ}
-        string=${string//Ꙡ/ꙡ}
-        string=${string//Ꙣ/ꙣ}
-        string=${string//Ꙥ/ꙥ}
-        string=${string//Ꙧ/ꙧ}
-        string=${string//Ꙩ/ꙩ}
-        string=${string//Ꙫ/ꙫ}
-        string=${string//Ꙭ/ꙭ}
-        string=${string//Ꚁ/ꚁ}
-        string=${string//Ꚃ/ꚃ}
-        string=${string//Ꚅ/ꚅ}
-        string=${string//Ꚇ/ꚇ}
-        string=${string//Ꚉ/ꚉ}
-        string=${string//Ꚋ/ꚋ}
-        string=${string//Ꚍ/ꚍ}
-        string=${string//Ꚏ/ꚏ}
-        string=${string//Ꚑ/ꚑ}
-        string=${string//Ꚓ/ꚓ}
-        string=${string//Ꚕ/ꚕ}
-        string=${string//Ꚗ/ꚗ}
-        string=${string//Ꚙ/ꚙ}
-        string=${string//Ꚛ/ꚛ}
-        string=${string//Ꜣ/ꜣ}
-        string=${string//Ꜥ/ꜥ}
-        string=${string//Ꜧ/ꜧ}
-        string=${string//Ꜩ/ꜩ}
-        string=${string//Ꜫ/ꜫ}
-        string=${string//Ꜭ/ꜭ}
-        string=${string//Ꜯ/ꜯ}
-        string=${string//Ꜳ/ꜳ}
-        string=${string//Ꜵ/ꜵ}
-        string=${string//Ꜷ/ꜷ}
-        string=${string//Ꜹ/ꜹ}
-        string=${string//Ꜻ/ꜻ}
-        string=${string//Ꜽ/ꜽ}
-        string=${string//Ꜿ/ꜿ}
-        string=${string//Ꝁ/ꝁ}
-        string=${string//Ꝃ/ꝃ}
-        string=${string//Ꝅ/ꝅ}
-        string=${string//Ꝇ/ꝇ}
-        string=${string//Ꝉ/ꝉ}
-        string=${string//Ꝋ/ꝋ}
-        string=${string//Ꝍ/ꝍ}
-        string=${string//Ꝏ/ꝏ}
-        string=${string//Ꝑ/ꝑ}
-        string=${string//Ꝓ/ꝓ}
-        string=${string//Ꝕ/ꝕ}
-        string=${string//Ꝗ/ꝗ}
-        string=${string//Ꝙ/ꝙ}
-        string=${string//Ꝛ/ꝛ}
-        string=${string//Ꝝ/ꝝ}
-        string=${string//Ꝟ/ꝟ}
-        string=${string//Ꝡ/ꝡ}
-        string=${string//Ꝣ/ꝣ}
-        string=${string//Ꝥ/ꝥ}
-        string=${string//Ꝧ/ꝧ}
-        string=${string//Ꝩ/ꝩ}
-        string=${string//Ꝫ/ꝫ}
-        string=${string//Ꝭ/ꝭ}
-        string=${string//Ꝯ/ꝯ}
-        string=${string//Ꝺ/ꝺ}
-        string=${string//Ꝼ/ꝼ}
-        string=${string//Ᵹ/ᵹ}
-        string=${string//Ꝿ/ꝿ}
-        string=${string//Ꞁ/ꞁ}
-        string=${string//Ꞃ/ꞃ}
-        string=${string//Ꞅ/ꞅ}
-        string=${string//Ꞇ/ꞇ}
-        string=${string//Ꞌ/ꞌ}
-        string=${string//Ɥ/ɥ}
-        string=${string//Ꞑ/ꞑ}
-        string=${string//Ꞓ/ꞓ}
-        string=${string//Ꞗ/ꞗ}
-        string=${string//Ꞙ/ꞙ}
-        string=${string//Ꞛ/ꞛ}
-        string=${string//Ꞝ/ꞝ}
-        string=${string//Ꞟ/ꞟ}
-        string=${string//Ꞡ/ꞡ}
-        string=${string//Ꞣ/ꞣ}
-        string=${string//Ꞥ/ꞥ}
-        string=${string//Ꞧ/ꞧ}
-        string=${string//Ꞩ/ꞩ}
-        string=${string//Ɦ/ɦ}
-        string=${string//Ɜ/ɜ}
-        string=${string//Ɡ/ɡ}
-        string=${string//Ɬ/ɬ}
-        string=${string//Ɪ/ɪ}
-        string=${string//Ʞ/ʞ}
-        string=${string//Ʇ/ʇ}
-        string=${string//Ʝ/ʝ}
-        string=${string//Ꭓ/ꭓ}
-        string=${string//Ꞵ/ꞵ}
-        string=${string//Ꞷ/ꞷ}
-        string=${string//Ａ/ａ}
-        string=${string//Ｂ/ｂ}
-        string=${string//Ｃ/ｃ}
-        string=${string//Ｄ/ｄ}
-        string=${string//Ｅ/ｅ}
-        string=${string//Ｆ/ｆ}
-        string=${string//Ｇ/ｇ}
-        string=${string//Ｈ/ｈ}
-        string=${string//Ｉ/ｉ}
-        string=${string//Ｊ/ｊ}
-        string=${string//Ｋ/ｋ}
-        string=${string//Ｌ/ｌ}
-        string=${string//Ｍ/ｍ}
-        string=${string//Ｎ/ｎ}
-        string=${string//Ｏ/ｏ}
-        string=${string//Ｐ/ｐ}
-        string=${string//Ｑ/ｑ}
-        string=${string//Ｒ/ｒ}
-        string=${string//Ｓ/ｓ}
-        string=${string//Ｔ/ｔ}
-        string=${string//Ｕ/ｕ}
-        string=${string//Ｖ/ｖ}
-        string=${string//Ｗ/ｗ}
-        string=${string//Ｘ/ｘ}
-        string=${string//Ｙ/ｙ}
-        string=${string//Ｚ/ｚ}
-        string=${string//𐐀/𐐨}
-        string=${string//𐐁/𐐩}
-        string=${string//𐐂/𐐪}
-        string=${string//𐐃/𐐫}
-        string=${string//𐐄/𐐬}
-        string=${string//𐐅/𐐭}
-        string=${string//𐐆/𐐮}
-        string=${string//𐐇/𐐯}
-        string=${string//𐐈/𐐰}
-        string=${string//𐐉/𐐱}
-        string=${string//𐐊/𐐲}
-        string=${string//𐐋/𐐳}
-        string=${string//𐐌/𐐴}
-        string=${string//𐐍/𐐵}
-        string=${string//𐐎/𐐶}
-        string=${string//𐐏/𐐷}
-        string=${string//𐐐/𐐸}
-        string=${string//𐐑/𐐹}
-        string=${string//𐐒/𐐺}
-        string=${string//𐐓/𐐻}
-        string=${string//𐐔/𐐼}
-        string=${string//𐐕/𐐽}
-        string=${string//𐐖/𐐾}
-        string=${string//𐐗/𐐿}
-        string=${string//𐐘/𐑀}
-        string=${string//𐐙/𐑁}
-        string=${string//𐐚/𐑂}
-        string=${string//𐐛/𐑃}
-        string=${string//𐐜/𐑄}
-        string=${string//𐐝/𐑅}
-        string=${string//𐐞/𐑆}
-        string=${string//𐐟/𐑇}
-        string=${string//𐐠/𐑈}
-        string=${string//𐐡/𐑉}
-        string=${string//𐐢/𐑊}
-        string=${string//𐐣/𐑋}
-        string=${string//𐐤/𐑌}
-        string=${string//𐐥/𐑍}
-        string=${string//𐐦/𐑎}
-        string=${string//𐐧/𐑏}
-        string=${string//𐒰/𐓘}
-        string=${string//𐒱/𐓙}
-        string=${string//𐒲/𐓚}
-        string=${string//𐒳/𐓛}
-        string=${string//𐒴/𐓜}
-        string=${string//𐒵/𐓝}
-        string=${string//𐒶/𐓞}
-        string=${string//𐒷/𐓟}
-        string=${string//𐒸/𐓠}
-        string=${string//𐒹/𐓡}
-        string=${string//𐒺/𐓢}
-        string=${string//𐒻/𐓣}
-        string=${string//𐒼/𐓤}
-        string=${string//𐒽/𐓥}
-        string=${string//𐒾/𐓦}
-        string=${string//𐒿/𐓧}
-        string=${string//𐓀/𐓨}
-        string=${string//𐓁/𐓩}
-        string=${string//𐓂/𐓪}
-        string=${string//𐓃/𐓫}
-        string=${string//𐓄/𐓬}
-        string=${string//𐓅/𐓭}
-        string=${string//𐓆/𐓮}
-        string=${string//𐓇/𐓯}
-        string=${string//𐓈/𐓰}
-        string=${string//𐓉/𐓱}
-        string=${string//𐓊/𐓲}
-        string=${string//𐓋/𐓳}
-        string=${string//𐓌/𐓴}
-        string=${string//𐓍/𐓵}
-        string=${string//𐓎/𐓶}
-        string=${string//𐓏/𐓷}
-        string=${string//𐓐/𐓸}
-        string=${string//𐓑/𐓹}
-        string=${string//𐓒/𐓺}
-        string=${string//𐓓/𐓻}
-        string=${string//𐲀/𐳀}
-        string=${string//𐲁/𐳁}
-        string=${string//𐲂/𐳂}
-        string=${string//𐲃/𐳃}
-        string=${string//𐲄/𐳄}
-        string=${string//𐲅/𐳅}
-        string=${string//𐲆/𐳆}
-        string=${string//𐲇/𐳇}
-        string=${string//𐲈/𐳈}
-        string=${string//𐲉/𐳉}
-        string=${string//𐲊/𐳊}
-        string=${string//𐲋/𐳋}
-        string=${string//𐲌/𐳌}
-        string=${string//𐲍/𐳍}
-        string=${string//𐲎/𐳎}
-        string=${string//𐲏/𐳏}
-        string=${string//𐲐/𐳐}
-        string=${string//𐲑/𐳑}
-        string=${string//𐲒/𐳒}
-        string=${string//𐲓/𐳓}
-        string=${string//𐲔/𐳔}
-        string=${string//𐲕/𐳕}
-        string=${string//𐲖/𐳖}
-        string=${string//𐲗/𐳗}
-        string=${string//𐲘/𐳘}
-        string=${string//𐲙/𐳙}
-        string=${string//𐲚/𐳚}
-        string=${string//𐲛/𐳛}
-        string=${string//𐲜/𐳜}
-        string=${string//𐲝/𐳝}
-        string=${string//𐲞/𐳞}
-        string=${string//𐲟/𐳟}
-        string=${string//𐲠/𐳠}
-        string=${string//𐲡/𐳡}
-        string=${string//𐲢/𐳢}
-        string=${string//𐲣/𐳣}
-        string=${string//𐲤/𐳤}
-        string=${string//𐲥/𐳥}
-        string=${string//𐲦/𐳦}
-        string=${string//𐲧/𐳧}
-        string=${string//𐲨/𐳨}
-        string=${string//𐲩/𐳩}
-        string=${string//𐲪/𐳪}
-        string=${string//𐲫/𐳫}
-        string=${string//𐲬/𐳬}
-        string=${string//𐲭/𐳭}
-        string=${string//𐲮/𐳮}
-        string=${string//𐲯/𐳯}
-        string=${string//𐲰/𐳰}
-        string=${string//𐲱/𐳱}
-        string=${string//𐲲/𐳲}
-        string=${string//𑢠/𑣀}
-        string=${string//𑢡/𑣁}
-        string=${string//𑢢/𑣂}
-        string=${string//𑢣/𑣃}
-        string=${string//𑢤/𑣄}
-        string=${string//𑢥/𑣅}
-        string=${string//𑢦/𑣆}
-        string=${string//𑢧/𑣇}
-        string=${string//𑢨/𑣈}
-        string=${string//𑢩/𑣉}
-        string=${string//𑢪/𑣊}
-        string=${string//𑢫/𑣋}
-        string=${string//𑢬/𑣌}
-        string=${string//𑢭/𑣍}
-        string=${string//𑢮/𑣎}
-        string=${string//𑢯/𑣏}
-        string=${string//𑢰/𑣐}
-        string=${string//𑢱/𑣑}
-        string=${string//𑢲/𑣒}
-        string=${string//𑢳/𑣓}
-        string=${string//𑢴/𑣔}
-        string=${string//𑢵/𑣕}
-        string=${string//𑢶/𑣖}
-        string=${string//𑢷/𑣗}
-        string=${string//𑢸/𑣘}
-        string=${string//𑢹/𑣙}
-        string=${string//𑢺/𑣚}
-        string=${string//𑢻/𑣛}
-        string=${string//𑢼/𑣜}
-        string=${string//𑢽/𑣝}
-        string=${string//𑢾/𑣞}
-        string=${string//𑢿/𑣟}
-        string=${string//𞤀/𞤢}
-        string=${string//𞤁/𞤣}
-        string=${string//𞤂/𞤤}
-        string=${string//𞤃/𞤥}
-        string=${string//𞤄/𞤦}
-        string=${string//𞤅/𞤧}
-        string=${string//𞤆/𞤨}
-        string=${string//𞤇/𞤩}
-        string=${string//𞤈/𞤪}
-        string=${string//𞤉/𞤫}
-        string=${string//𞤊/𞤬}
-        string=${string//𞤋/𞤭}
-        string=${string//𞤌/𞤮}
-        string=${string//𞤍/𞤯}
-        string=${string//𞤎/𞤰}
-        string=${string//𞤏/𞤱}
-        string=${string//𞤐/𞤲}
-        string=${string//𞤑/𞤳}
-        string=${string//𞤒/𞤴}
-        string=${string//𞤓/𞤵}
-        string=${string//𞤔/𞤶}
-        string=${string//𞤕/𞤷}
-        string=${string//𞤖/𞤸}
-        string=${string//𞤗/𞤹}
-        string=${string//𞤘/𞤺}
-        string=${string//𞤙/𞤻}
-        string=${string//𞤚/𞤼}
-        string=${string//𞤛/𞤽}
-        string=${string//𞤜/𞤾}
-        string=${string//𞤝/𞤿}
-        string=${string//𞤞/𞥀}
-        string=${string//𞤟/𞥁}
-        string=${string//𞤠/𞥂}
-        string=${string//𞤡/𞥃}
     fi
 
     local "${1-}" && assign::value "$1" "$string"
 }
 
-if [[ "${BASH_VERSINFO[0]}" -lt 4 ]] || [[ "${BASH_VERSINFO[0]}" -eq 4 && "${BASH_VERSINFO[1]}" -lt 2 ]]; then
-    # Bash before 4.2 has no built-in case conversion; use the fallback.
-    string::toLower() {
-        string::toLowerFallback "$1" "$2"
-    }
-fi
 
-
-if [[ "${BASH_VERSINFO[0]}" -gt 4 ]] || [[ "${BASH_VERSINFO[0]}" -eq 4 && "${BASH_VERSINFO[1]}" -ge 2 ]]; then
-    # Converts a string to uppercase. Uses Bash's built-in conversion, which
-    # depends on the current locale (LC_CTYPE); use string::toUpperFallback for
-    # Unicode conversion that does not depend on the locale.
-    #
-    # $1 - Destination variable name.
-    # $2 - String to convert.
-    #
-    # Returns nothing.
-    string::toUpper() {
-        local "${1-}" && assign::value "$1" "${2^^}"
-    }
-fi
-
-
-# Converts a string to uppercase. Not locale-aware, but does handle Unicode.
+# Converts ASCII letters in a string to uppercase. Other bytes, including
+# letters outside ASCII such as "Ä", are left unchanged, so the result is the
+# same in every locale and every version of Bash. For Unicode case conversion,
+# use unicase::toUpper from the unicase library.
 #
 # $1 - Destination variable name.
 # $2 - String to convert.
 #
+# Examples
+#
+#   string::toUpper result "Hello ärger"
+#   # result="HELLO äRGER"
+#
 # Returns nothing.
-string::toUpperFallback() {
-    local string
+string::toUpper() {
+    local LC_ALL=C string
 
-    string=$2
-
-    if [[ "$string" != *[^[:ascii:]]* ]]; then
-        string=${string//a/A}
-        string=${string//b/B}
-        string=${string//c/C}
-        string=${string//d/D}
-        string=${string//e/E}
-        string=${string//f/F}
-        string=${string//g/G}
-        string=${string//h/H}
-        string=${string//i/I}
-        string=${string//j/J}
-        string=${string//k/K}
-        string=${string//l/L}
-        string=${string//m/M}
-        string=${string//n/N}
-        string=${string//o/O}
-        string=${string//p/P}
-        string=${string//q/Q}
-        string=${string//r/R}
-        string=${string//s/S}
-        string=${string//t/T}
-        string=${string//u/U}
-        string=${string//v/V}
-        string=${string//w/W}
-        string=${string//x/X}
-        string=${string//y/Y}
-        string=${string//z/Z}
+    # With LC_ALL=C, Bash 4's conversion changes only ASCII letters, in
+    # every locale (in Turkish locales, "i" and "I" would otherwise become
+    # dotted or dotless letters).
+    if [[ "${BASH_VERSINFO[0]}" -ge 4 ]]; then
+        string=${2^^}
     else
+        string=$2
         string=${string//a/A}
         string=${string//b/B}
         string=${string//c/C}
@@ -2838,1312 +1548,10 @@ string::toUpperFallback() {
         string=${string//x/X}
         string=${string//y/Y}
         string=${string//z/Z}
-        string=${string//µ/Μ}
-        string=${string//à/À}
-        string=${string//á/Á}
-        string=${string//â/Â}
-        string=${string//ã/Ã}
-        string=${string//ä/Ä}
-        string=${string//å/Å}
-        string=${string//æ/Æ}
-        string=${string//ç/Ç}
-        string=${string//è/È}
-        string=${string//é/É}
-        string=${string//ê/Ê}
-        string=${string//ë/Ë}
-        string=${string//ì/Ì}
-        string=${string//í/Í}
-        string=${string//î/Î}
-        string=${string//ï/Ï}
-        string=${string//ð/Ð}
-        string=${string//ñ/Ñ}
-        string=${string//ò/Ò}
-        string=${string//ó/Ó}
-        string=${string//ô/Ô}
-        string=${string//õ/Õ}
-        string=${string//ö/Ö}
-        string=${string//ø/Ø}
-        string=${string//ù/Ù}
-        string=${string//ú/Ú}
-        string=${string//û/Û}
-        string=${string//ü/Ü}
-        string=${string//ý/Ý}
-        string=${string//þ/Þ}
-        string=${string//ÿ/Ÿ}
-        string=${string//ā/Ā}
-        string=${string//ă/Ă}
-        string=${string//ą/Ą}
-        string=${string//ć/Ć}
-        string=${string//ĉ/Ĉ}
-        string=${string//ċ/Ċ}
-        string=${string//č/Č}
-        string=${string//ď/Ď}
-        string=${string//đ/Đ}
-        string=${string//ē/Ē}
-        string=${string//ĕ/Ĕ}
-        string=${string//ė/Ė}
-        string=${string//ę/Ę}
-        string=${string//ě/Ě}
-        string=${string//ĝ/Ĝ}
-        string=${string//ğ/Ğ}
-        string=${string//ġ/Ġ}
-        string=${string//ģ/Ģ}
-        string=${string//ĥ/Ĥ}
-        string=${string//ħ/Ħ}
-        string=${string//ĩ/Ĩ}
-        string=${string//ī/Ī}
-        string=${string//ĭ/Ĭ}
-        string=${string//į/Į}
-        string=${string//ı/I}
-        string=${string//ĳ/Ĳ}
-        string=${string//ĵ/Ĵ}
-        string=${string//ķ/Ķ}
-        string=${string//ĺ/Ĺ}
-        string=${string//ļ/Ļ}
-        string=${string//ľ/Ľ}
-        string=${string//ŀ/Ŀ}
-        string=${string//ł/Ł}
-        string=${string//ń/Ń}
-        string=${string//ņ/Ņ}
-        string=${string//ň/Ň}
-        string=${string//ŋ/Ŋ}
-        string=${string//ō/Ō}
-        string=${string//ŏ/Ŏ}
-        string=${string//ő/Ő}
-        string=${string//œ/Œ}
-        string=${string//ŕ/Ŕ}
-        string=${string//ŗ/Ŗ}
-        string=${string//ř/Ř}
-        string=${string//ś/Ś}
-        string=${string//ŝ/Ŝ}
-        string=${string//ş/Ş}
-        string=${string//š/Š}
-        string=${string//ţ/Ţ}
-        string=${string//ť/Ť}
-        string=${string//ŧ/Ŧ}
-        string=${string//ũ/Ũ}
-        string=${string//ū/Ū}
-        string=${string//ŭ/Ŭ}
-        string=${string//ů/Ů}
-        string=${string//ű/Ű}
-        string=${string//ų/Ų}
-        string=${string//ŵ/Ŵ}
-        string=${string//ŷ/Ŷ}
-        string=${string//ź/Ź}
-        string=${string//ż/Ż}
-        string=${string//ž/Ž}
-        string=${string//ſ/S}
-        string=${string//ƀ/Ƀ}
-        string=${string//ƃ/Ƃ}
-        string=${string//ƅ/Ƅ}
-        string=${string//ƈ/Ƈ}
-        string=${string//ƌ/Ƌ}
-        string=${string//ƒ/Ƒ}
-        string=${string//ƕ/Ƕ}
-        string=${string//ƙ/Ƙ}
-        string=${string//ƚ/Ƚ}
-        string=${string//ƞ/Ƞ}
-        string=${string//ơ/Ơ}
-        string=${string//ƣ/Ƣ}
-        string=${string//ƥ/Ƥ}
-        string=${string//ƨ/Ƨ}
-        string=${string//ƭ/Ƭ}
-        string=${string//ư/Ư}
-        string=${string//ƴ/Ƴ}
-        string=${string//ƶ/Ƶ}
-        string=${string//ƹ/Ƹ}
-        string=${string//ƽ/Ƽ}
-        string=${string//ƿ/Ƿ}
-        string=${string//ǅ/Ǆ}
-        string=${string//ǆ/Ǆ}
-        string=${string//ǈ/Ǉ}
-        string=${string//ǉ/Ǉ}
-        string=${string//ǋ/Ǌ}
-        string=${string//ǌ/Ǌ}
-        string=${string//ǎ/Ǎ}
-        string=${string//ǐ/Ǐ}
-        string=${string//ǒ/Ǒ}
-        string=${string//ǔ/Ǔ}
-        string=${string//ǖ/Ǖ}
-        string=${string//ǘ/Ǘ}
-        string=${string//ǚ/Ǚ}
-        string=${string//ǜ/Ǜ}
-        string=${string//ǝ/Ǝ}
-        string=${string//ǟ/Ǟ}
-        string=${string//ǡ/Ǡ}
-        string=${string//ǣ/Ǣ}
-        string=${string//ǥ/Ǥ}
-        string=${string//ǧ/Ǧ}
-        string=${string//ǩ/Ǩ}
-        string=${string//ǫ/Ǫ}
-        string=${string//ǭ/Ǭ}
-        string=${string//ǯ/Ǯ}
-        string=${string//ǲ/Ǳ}
-        string=${string//ǳ/Ǳ}
-        string=${string//ǵ/Ǵ}
-        string=${string//ǹ/Ǹ}
-        string=${string//ǻ/Ǻ}
-        string=${string//ǽ/Ǽ}
-        string=${string//ǿ/Ǿ}
-        string=${string//ȁ/Ȁ}
-        string=${string//ȃ/Ȃ}
-        string=${string//ȅ/Ȅ}
-        string=${string//ȇ/Ȇ}
-        string=${string//ȉ/Ȉ}
-        string=${string//ȋ/Ȋ}
-        string=${string//ȍ/Ȍ}
-        string=${string//ȏ/Ȏ}
-        string=${string//ȑ/Ȑ}
-        string=${string//ȓ/Ȓ}
-        string=${string//ȕ/Ȕ}
-        string=${string//ȗ/Ȗ}
-        string=${string//ș/Ș}
-        string=${string//ț/Ț}
-        string=${string//ȝ/Ȝ}
-        string=${string//ȟ/Ȟ}
-        string=${string//ȣ/Ȣ}
-        string=${string//ȥ/Ȥ}
-        string=${string//ȧ/Ȧ}
-        string=${string//ȩ/Ȩ}
-        string=${string//ȫ/Ȫ}
-        string=${string//ȭ/Ȭ}
-        string=${string//ȯ/Ȯ}
-        string=${string//ȱ/Ȱ}
-        string=${string//ȳ/Ȳ}
-        string=${string//ȼ/Ȼ}
-        string=${string//ȿ/Ȿ}
-        string=${string//ɀ/Ɀ}
-        string=${string//ɂ/Ɂ}
-        string=${string//ɇ/Ɇ}
-        string=${string//ɉ/Ɉ}
-        string=${string//ɋ/Ɋ}
-        string=${string//ɍ/Ɍ}
-        string=${string//ɏ/Ɏ}
-        string=${string//ɐ/Ɐ}
-        string=${string//ɑ/Ɑ}
-        string=${string//ɒ/Ɒ}
-        string=${string//ɓ/Ɓ}
-        string=${string//ɔ/Ɔ}
-        string=${string//ɖ/Ɖ}
-        string=${string//ɗ/Ɗ}
-        string=${string//ə/Ə}
-        string=${string//ɛ/Ɛ}
-        string=${string//ɜ/Ɜ}
-        string=${string//ɠ/Ɠ}
-        string=${string//ɡ/Ɡ}
-        string=${string//ɣ/Ɣ}
-        string=${string//ɥ/Ɥ}
-        string=${string//ɦ/Ɦ}
-        string=${string//ɨ/Ɨ}
-        string=${string//ɩ/Ɩ}
-        string=${string//ɪ/Ɪ}
-        string=${string//ɫ/Ɫ}
-        string=${string//ɬ/Ɬ}
-        string=${string//ɯ/Ɯ}
-        string=${string//ɱ/Ɱ}
-        string=${string//ɲ/Ɲ}
-        string=${string//ɵ/Ɵ}
-        string=${string//ɽ/Ɽ}
-        string=${string//ʀ/Ʀ}
-        string=${string//ʃ/Ʃ}
-        string=${string//ʇ/Ʇ}
-        string=${string//ʈ/Ʈ}
-        string=${string//ʉ/Ʉ}
-        string=${string//ʊ/Ʊ}
-        string=${string//ʋ/Ʋ}
-        string=${string//ʌ/Ʌ}
-        string=${string//ʒ/Ʒ}
-        string=${string//ʝ/Ʝ}
-        string=${string//ʞ/Ʞ}
-        string=${string//ͅ/Ι}
-        string=${string//ͱ/Ͱ}
-        string=${string//ͳ/Ͳ}
-        string=${string//ͷ/Ͷ}
-        string=${string//ͻ/Ͻ}
-        string=${string//ͼ/Ͼ}
-        string=${string//ͽ/Ͽ}
-        string=${string//ά/Ά}
-        string=${string//έ/Έ}
-        string=${string//ή/Ή}
-        string=${string//ί/Ί}
-        string=${string//α/Α}
-        string=${string//β/Β}
-        string=${string//γ/Γ}
-        string=${string//δ/Δ}
-        string=${string//ε/Ε}
-        string=${string//ζ/Ζ}
-        string=${string//η/Η}
-        string=${string//θ/Θ}
-        string=${string//ι/Ι}
-        string=${string//κ/Κ}
-        string=${string//λ/Λ}
-        string=${string//μ/Μ}
-        string=${string//ν/Ν}
-        string=${string//ξ/Ξ}
-        string=${string//ο/Ο}
-        string=${string//π/Π}
-        string=${string//ρ/Ρ}
-        string=${string//ς/Σ}
-        string=${string//σ/Σ}
-        string=${string//τ/Τ}
-        string=${string//υ/Υ}
-        string=${string//φ/Φ}
-        string=${string//χ/Χ}
-        string=${string//ψ/Ψ}
-        string=${string//ω/Ω}
-        string=${string//ϊ/Ϊ}
-        string=${string//ϋ/Ϋ}
-        string=${string//ό/Ό}
-        string=${string//ύ/Ύ}
-        string=${string//ώ/Ώ}
-        string=${string//ϐ/Β}
-        string=${string//ϑ/Θ}
-        string=${string//ϕ/Φ}
-        string=${string//ϖ/Π}
-        string=${string//ϗ/Ϗ}
-        string=${string//ϙ/Ϙ}
-        string=${string//ϛ/Ϛ}
-        string=${string//ϝ/Ϝ}
-        string=${string//ϟ/Ϟ}
-        string=${string//ϡ/Ϡ}
-        string=${string//ϣ/Ϣ}
-        string=${string//ϥ/Ϥ}
-        string=${string//ϧ/Ϧ}
-        string=${string//ϩ/Ϩ}
-        string=${string//ϫ/Ϫ}
-        string=${string//ϭ/Ϭ}
-        string=${string//ϯ/Ϯ}
-        string=${string//ϰ/Κ}
-        string=${string//ϱ/Ρ}
-        string=${string//ϲ/Ϲ}
-        string=${string//ϳ/Ϳ}
-        string=${string//ϵ/Ε}
-        string=${string//ϸ/Ϸ}
-        string=${string//ϻ/Ϻ}
-        string=${string//а/А}
-        string=${string//б/Б}
-        string=${string//в/В}
-        string=${string//г/Г}
-        string=${string//д/Д}
-        string=${string//е/Е}
-        string=${string//ж/Ж}
-        string=${string//з/З}
-        string=${string//и/И}
-        string=${string//й/Й}
-        string=${string//к/К}
-        string=${string//л/Л}
-        string=${string//м/М}
-        string=${string//н/Н}
-        string=${string//о/О}
-        string=${string//п/П}
-        string=${string//р/Р}
-        string=${string//с/С}
-        string=${string//т/Т}
-        string=${string//у/У}
-        string=${string//ф/Ф}
-        string=${string//х/Х}
-        string=${string//ц/Ц}
-        string=${string//ч/Ч}
-        string=${string//ш/Ш}
-        string=${string//щ/Щ}
-        string=${string//ъ/Ъ}
-        string=${string//ы/Ы}
-        string=${string//ь/Ь}
-        string=${string//э/Э}
-        string=${string//ю/Ю}
-        string=${string//я/Я}
-        string=${string//ѐ/Ѐ}
-        string=${string//ё/Ё}
-        string=${string//ђ/Ђ}
-        string=${string//ѓ/Ѓ}
-        string=${string//є/Є}
-        string=${string//ѕ/Ѕ}
-        string=${string//і/І}
-        string=${string//ї/Ї}
-        string=${string//ј/Ј}
-        string=${string//љ/Љ}
-        string=${string//њ/Њ}
-        string=${string//ћ/Ћ}
-        string=${string//ќ/Ќ}
-        string=${string//ѝ/Ѝ}
-        string=${string//ў/Ў}
-        string=${string//џ/Џ}
-        string=${string//ѡ/Ѡ}
-        string=${string//ѣ/Ѣ}
-        string=${string//ѥ/Ѥ}
-        string=${string//ѧ/Ѧ}
-        string=${string//ѩ/Ѩ}
-        string=${string//ѫ/Ѫ}
-        string=${string//ѭ/Ѭ}
-        string=${string//ѯ/Ѯ}
-        string=${string//ѱ/Ѱ}
-        string=${string//ѳ/Ѳ}
-        string=${string//ѵ/Ѵ}
-        string=${string//ѷ/Ѷ}
-        string=${string//ѹ/Ѹ}
-        string=${string//ѻ/Ѻ}
-        string=${string//ѽ/Ѽ}
-        string=${string//ѿ/Ѿ}
-        string=${string//ҁ/Ҁ}
-        string=${string//ҋ/Ҋ}
-        string=${string//ҍ/Ҍ}
-        string=${string//ҏ/Ҏ}
-        string=${string//ґ/Ґ}
-        string=${string//ғ/Ғ}
-        string=${string//ҕ/Ҕ}
-        string=${string//җ/Җ}
-        string=${string//ҙ/Ҙ}
-        string=${string//қ/Қ}
-        string=${string//ҝ/Ҝ}
-        string=${string//ҟ/Ҟ}
-        string=${string//ҡ/Ҡ}
-        string=${string//ң/Ң}
-        string=${string//ҥ/Ҥ}
-        string=${string//ҧ/Ҧ}
-        string=${string//ҩ/Ҩ}
-        string=${string//ҫ/Ҫ}
-        string=${string//ҭ/Ҭ}
-        string=${string//ү/Ү}
-        string=${string//ұ/Ұ}
-        string=${string//ҳ/Ҳ}
-        string=${string//ҵ/Ҵ}
-        string=${string//ҷ/Ҷ}
-        string=${string//ҹ/Ҹ}
-        string=${string//һ/Һ}
-        string=${string//ҽ/Ҽ}
-        string=${string//ҿ/Ҿ}
-        string=${string//ӂ/Ӂ}
-        string=${string//ӄ/Ӄ}
-        string=${string//ӆ/Ӆ}
-        string=${string//ӈ/Ӈ}
-        string=${string//ӊ/Ӊ}
-        string=${string//ӌ/Ӌ}
-        string=${string//ӎ/Ӎ}
-        string=${string//ӏ/Ӏ}
-        string=${string//ӑ/Ӑ}
-        string=${string//ӓ/Ӓ}
-        string=${string//ӕ/Ӕ}
-        string=${string//ӗ/Ӗ}
-        string=${string//ә/Ә}
-        string=${string//ӛ/Ӛ}
-        string=${string//ӝ/Ӝ}
-        string=${string//ӟ/Ӟ}
-        string=${string//ӡ/Ӡ}
-        string=${string//ӣ/Ӣ}
-        string=${string//ӥ/Ӥ}
-        string=${string//ӧ/Ӧ}
-        string=${string//ө/Ө}
-        string=${string//ӫ/Ӫ}
-        string=${string//ӭ/Ӭ}
-        string=${string//ӯ/Ӯ}
-        string=${string//ӱ/Ӱ}
-        string=${string//ӳ/Ӳ}
-        string=${string//ӵ/Ӵ}
-        string=${string//ӷ/Ӷ}
-        string=${string//ӹ/Ӹ}
-        string=${string//ӻ/Ӻ}
-        string=${string//ӽ/Ӽ}
-        string=${string//ӿ/Ӿ}
-        string=${string//ԁ/Ԁ}
-        string=${string//ԃ/Ԃ}
-        string=${string//ԅ/Ԅ}
-        string=${string//ԇ/Ԇ}
-        string=${string//ԉ/Ԉ}
-        string=${string//ԋ/Ԋ}
-        string=${string//ԍ/Ԍ}
-        string=${string//ԏ/Ԏ}
-        string=${string//ԑ/Ԑ}
-        string=${string//ԓ/Ԓ}
-        string=${string//ԕ/Ԕ}
-        string=${string//ԗ/Ԗ}
-        string=${string//ԙ/Ԙ}
-        string=${string//ԛ/Ԛ}
-        string=${string//ԝ/Ԝ}
-        string=${string//ԟ/Ԟ}
-        string=${string//ԡ/Ԡ}
-        string=${string//ԣ/Ԣ}
-        string=${string//ԥ/Ԥ}
-        string=${string//ԧ/Ԧ}
-        string=${string//ԩ/Ԩ}
-        string=${string//ԫ/Ԫ}
-        string=${string//ԭ/Ԭ}
-        string=${string//ԯ/Ԯ}
-        string=${string//ա/Ա}
-        string=${string//բ/Բ}
-        string=${string//գ/Գ}
-        string=${string//դ/Դ}
-        string=${string//ե/Ե}
-        string=${string//զ/Զ}
-        string=${string//է/Է}
-        string=${string//ը/Ը}
-        string=${string//թ/Թ}
-        string=${string//ժ/Ժ}
-        string=${string//ի/Ի}
-        string=${string//լ/Լ}
-        string=${string//խ/Խ}
-        string=${string//ծ/Ծ}
-        string=${string//կ/Կ}
-        string=${string//հ/Հ}
-        string=${string//ձ/Ձ}
-        string=${string//ղ/Ղ}
-        string=${string//ճ/Ճ}
-        string=${string//մ/Մ}
-        string=${string//յ/Յ}
-        string=${string//ն/Ն}
-        string=${string//շ/Շ}
-        string=${string//ո/Ո}
-        string=${string//չ/Չ}
-        string=${string//պ/Պ}
-        string=${string//ջ/Ջ}
-        string=${string//ռ/Ռ}
-        string=${string//ս/Ս}
-        string=${string//վ/Վ}
-        string=${string//տ/Տ}
-        string=${string//ր/Ր}
-        string=${string//ց/Ց}
-        string=${string//ւ/Ւ}
-        string=${string//փ/Փ}
-        string=${string//ք/Ք}
-        string=${string//օ/Օ}
-        string=${string//ֆ/Ֆ}
-        string=${string//ᏸ/Ᏸ}
-        string=${string//ᏹ/Ᏹ}
-        string=${string//ᏺ/Ᏺ}
-        string=${string//ᏻ/Ᏻ}
-        string=${string//ᏼ/Ᏼ}
-        string=${string//ᏽ/Ᏽ}
-        string=${string//ᲀ/В}
-        string=${string//ᲁ/Д}
-        string=${string//ᲂ/О}
-        string=${string//ᲃ/С}
-        string=${string//ᲄ/Т}
-        string=${string//ᲅ/Т}
-        string=${string//ᲆ/Ъ}
-        string=${string//ᲇ/Ѣ}
-        string=${string//ᲈ/Ꙋ}
-        string=${string//ᵹ/Ᵹ}
-        string=${string//ᵽ/Ᵽ}
-        string=${string//ḁ/Ḁ}
-        string=${string//ḃ/Ḃ}
-        string=${string//ḅ/Ḅ}
-        string=${string//ḇ/Ḇ}
-        string=${string//ḉ/Ḉ}
-        string=${string//ḋ/Ḋ}
-        string=${string//ḍ/Ḍ}
-        string=${string//ḏ/Ḏ}
-        string=${string//ḑ/Ḑ}
-        string=${string//ḓ/Ḓ}
-        string=${string//ḕ/Ḕ}
-        string=${string//ḗ/Ḗ}
-        string=${string//ḙ/Ḙ}
-        string=${string//ḛ/Ḛ}
-        string=${string//ḝ/Ḝ}
-        string=${string//ḟ/Ḟ}
-        string=${string//ḡ/Ḡ}
-        string=${string//ḣ/Ḣ}
-        string=${string//ḥ/Ḥ}
-        string=${string//ḧ/Ḧ}
-        string=${string//ḩ/Ḩ}
-        string=${string//ḫ/Ḫ}
-        string=${string//ḭ/Ḭ}
-        string=${string//ḯ/Ḯ}
-        string=${string//ḱ/Ḱ}
-        string=${string//ḳ/Ḳ}
-        string=${string//ḵ/Ḵ}
-        string=${string//ḷ/Ḷ}
-        string=${string//ḹ/Ḹ}
-        string=${string//ḻ/Ḻ}
-        string=${string//ḽ/Ḽ}
-        string=${string//ḿ/Ḿ}
-        string=${string//ṁ/Ṁ}
-        string=${string//ṃ/Ṃ}
-        string=${string//ṅ/Ṅ}
-        string=${string//ṇ/Ṇ}
-        string=${string//ṉ/Ṉ}
-        string=${string//ṋ/Ṋ}
-        string=${string//ṍ/Ṍ}
-        string=${string//ṏ/Ṏ}
-        string=${string//ṑ/Ṑ}
-        string=${string//ṓ/Ṓ}
-        string=${string//ṕ/Ṕ}
-        string=${string//ṗ/Ṗ}
-        string=${string//ṙ/Ṙ}
-        string=${string//ṛ/Ṛ}
-        string=${string//ṝ/Ṝ}
-        string=${string//ṟ/Ṟ}
-        string=${string//ṡ/Ṡ}
-        string=${string//ṣ/Ṣ}
-        string=${string//ṥ/Ṥ}
-        string=${string//ṧ/Ṧ}
-        string=${string//ṩ/Ṩ}
-        string=${string//ṫ/Ṫ}
-        string=${string//ṭ/Ṭ}
-        string=${string//ṯ/Ṯ}
-        string=${string//ṱ/Ṱ}
-        string=${string//ṳ/Ṳ}
-        string=${string//ṵ/Ṵ}
-        string=${string//ṷ/Ṷ}
-        string=${string//ṹ/Ṹ}
-        string=${string//ṻ/Ṻ}
-        string=${string//ṽ/Ṽ}
-        string=${string//ṿ/Ṿ}
-        string=${string//ẁ/Ẁ}
-        string=${string//ẃ/Ẃ}
-        string=${string//ẅ/Ẅ}
-        string=${string//ẇ/Ẇ}
-        string=${string//ẉ/Ẉ}
-        string=${string//ẋ/Ẋ}
-        string=${string//ẍ/Ẍ}
-        string=${string//ẏ/Ẏ}
-        string=${string//ẑ/Ẑ}
-        string=${string//ẓ/Ẓ}
-        string=${string//ẕ/Ẕ}
-        string=${string//ẛ/Ṡ}
-        string=${string//ạ/Ạ}
-        string=${string//ả/Ả}
-        string=${string//ấ/Ấ}
-        string=${string//ầ/Ầ}
-        string=${string//ẩ/Ẩ}
-        string=${string//ẫ/Ẫ}
-        string=${string//ậ/Ậ}
-        string=${string//ắ/Ắ}
-        string=${string//ằ/Ằ}
-        string=${string//ẳ/Ẳ}
-        string=${string//ẵ/Ẵ}
-        string=${string//ặ/Ặ}
-        string=${string//ẹ/Ẹ}
-        string=${string//ẻ/Ẻ}
-        string=${string//ẽ/Ẽ}
-        string=${string//ế/Ế}
-        string=${string//ề/Ề}
-        string=${string//ể/Ể}
-        string=${string//ễ/Ễ}
-        string=${string//ệ/Ệ}
-        string=${string//ỉ/Ỉ}
-        string=${string//ị/Ị}
-        string=${string//ọ/Ọ}
-        string=${string//ỏ/Ỏ}
-        string=${string//ố/Ố}
-        string=${string//ồ/Ồ}
-        string=${string//ổ/Ổ}
-        string=${string//ỗ/Ỗ}
-        string=${string//ộ/Ộ}
-        string=${string//ớ/Ớ}
-        string=${string//ờ/Ờ}
-        string=${string//ở/Ở}
-        string=${string//ỡ/Ỡ}
-        string=${string//ợ/Ợ}
-        string=${string//ụ/Ụ}
-        string=${string//ủ/Ủ}
-        string=${string//ứ/Ứ}
-        string=${string//ừ/Ừ}
-        string=${string//ử/Ử}
-        string=${string//ữ/Ữ}
-        string=${string//ự/Ự}
-        string=${string//ỳ/Ỳ}
-        string=${string//ỵ/Ỵ}
-        string=${string//ỷ/Ỷ}
-        string=${string//ỹ/Ỹ}
-        string=${string//ỻ/Ỻ}
-        string=${string//ỽ/Ỽ}
-        string=${string//ỿ/Ỿ}
-        string=${string//ἀ/Ἀ}
-        string=${string//ἁ/Ἁ}
-        string=${string//ἂ/Ἂ}
-        string=${string//ἃ/Ἃ}
-        string=${string//ἄ/Ἄ}
-        string=${string//ἅ/Ἅ}
-        string=${string//ἆ/Ἆ}
-        string=${string//ἇ/Ἇ}
-        string=${string//ἐ/Ἐ}
-        string=${string//ἑ/Ἑ}
-        string=${string//ἒ/Ἒ}
-        string=${string//ἓ/Ἓ}
-        string=${string//ἔ/Ἔ}
-        string=${string//ἕ/Ἕ}
-        string=${string//ἠ/Ἠ}
-        string=${string//ἡ/Ἡ}
-        string=${string//ἢ/Ἢ}
-        string=${string//ἣ/Ἣ}
-        string=${string//ἤ/Ἤ}
-        string=${string//ἥ/Ἥ}
-        string=${string//ἦ/Ἦ}
-        string=${string//ἧ/Ἧ}
-        string=${string//ἰ/Ἰ}
-        string=${string//ἱ/Ἱ}
-        string=${string//ἲ/Ἲ}
-        string=${string//ἳ/Ἳ}
-        string=${string//ἴ/Ἴ}
-        string=${string//ἵ/Ἵ}
-        string=${string//ἶ/Ἶ}
-        string=${string//ἷ/Ἷ}
-        string=${string//ὀ/Ὀ}
-        string=${string//ὁ/Ὁ}
-        string=${string//ὂ/Ὂ}
-        string=${string//ὃ/Ὃ}
-        string=${string//ὄ/Ὄ}
-        string=${string//ὅ/Ὅ}
-        string=${string//ὑ/Ὑ}
-        string=${string//ὓ/Ὓ}
-        string=${string//ὕ/Ὕ}
-        string=${string//ὗ/Ὗ}
-        string=${string//ὠ/Ὠ}
-        string=${string//ὡ/Ὡ}
-        string=${string//ὢ/Ὢ}
-        string=${string//ὣ/Ὣ}
-        string=${string//ὤ/Ὤ}
-        string=${string//ὥ/Ὥ}
-        string=${string//ὦ/Ὦ}
-        string=${string//ὧ/Ὧ}
-        string=${string//ὰ/Ὰ}
-        string=${string//ά/Ά}
-        string=${string//ὲ/Ὲ}
-        string=${string//έ/Έ}
-        string=${string//ὴ/Ὴ}
-        string=${string//ή/Ή}
-        string=${string//ὶ/Ὶ}
-        string=${string//ί/Ί}
-        string=${string//ὸ/Ὸ}
-        string=${string//ό/Ό}
-        string=${string//ὺ/Ὺ}
-        string=${string//ύ/Ύ}
-        string=${string//ὼ/Ὼ}
-        string=${string//ώ/Ώ}
-        string=${string//ᾀ/ᾈ}
-        string=${string//ᾁ/ᾉ}
-        string=${string//ᾂ/ᾊ}
-        string=${string//ᾃ/ᾋ}
-        string=${string//ᾄ/ᾌ}
-        string=${string//ᾅ/ᾍ}
-        string=${string//ᾆ/ᾎ}
-        string=${string//ᾇ/ᾏ}
-        string=${string//ᾐ/ᾘ}
-        string=${string//ᾑ/ᾙ}
-        string=${string//ᾒ/ᾚ}
-        string=${string//ᾓ/ᾛ}
-        string=${string//ᾔ/ᾜ}
-        string=${string//ᾕ/ᾝ}
-        string=${string//ᾖ/ᾞ}
-        string=${string//ᾗ/ᾟ}
-        string=${string//ᾠ/ᾨ}
-        string=${string//ᾡ/ᾩ}
-        string=${string//ᾢ/ᾪ}
-        string=${string//ᾣ/ᾫ}
-        string=${string//ᾤ/ᾬ}
-        string=${string//ᾥ/ᾭ}
-        string=${string//ᾦ/ᾮ}
-        string=${string//ᾧ/ᾯ}
-        string=${string//ᾰ/Ᾰ}
-        string=${string//ᾱ/Ᾱ}
-        string=${string//ᾳ/ᾼ}
-        string=${string//ι/Ι}
-        string=${string//ῃ/ῌ}
-        string=${string//ῐ/Ῐ}
-        string=${string//ῑ/Ῑ}
-        string=${string//ῠ/Ῠ}
-        string=${string//ῡ/Ῡ}
-        string=${string//ῥ/Ῥ}
-        string=${string//ῳ/ῼ}
-        string=${string//ⅎ/Ⅎ}
-        string=${string//ⅰ/Ⅰ}
-        string=${string//ⅱ/Ⅱ}
-        string=${string//ⅲ/Ⅲ}
-        string=${string//ⅳ/Ⅳ}
-        string=${string//ⅴ/Ⅴ}
-        string=${string//ⅵ/Ⅵ}
-        string=${string//ⅶ/Ⅶ}
-        string=${string//ⅷ/Ⅷ}
-        string=${string//ⅸ/Ⅸ}
-        string=${string//ⅹ/Ⅹ}
-        string=${string//ⅺ/Ⅺ}
-        string=${string//ⅻ/Ⅻ}
-        string=${string//ⅼ/Ⅼ}
-        string=${string//ⅽ/Ⅽ}
-        string=${string//ⅾ/Ⅾ}
-        string=${string//ⅿ/Ⅿ}
-        string=${string//ↄ/Ↄ}
-        string=${string//ⓐ/Ⓐ}
-        string=${string//ⓑ/Ⓑ}
-        string=${string//ⓒ/Ⓒ}
-        string=${string//ⓓ/Ⓓ}
-        string=${string//ⓔ/Ⓔ}
-        string=${string//ⓕ/Ⓕ}
-        string=${string//ⓖ/Ⓖ}
-        string=${string//ⓗ/Ⓗ}
-        string=${string//ⓘ/Ⓘ}
-        string=${string//ⓙ/Ⓙ}
-        string=${string//ⓚ/Ⓚ}
-        string=${string//ⓛ/Ⓛ}
-        string=${string//ⓜ/Ⓜ}
-        string=${string//ⓝ/Ⓝ}
-        string=${string//ⓞ/Ⓞ}
-        string=${string//ⓟ/Ⓟ}
-        string=${string//ⓠ/Ⓠ}
-        string=${string//ⓡ/Ⓡ}
-        string=${string//ⓢ/Ⓢ}
-        string=${string//ⓣ/Ⓣ}
-        string=${string//ⓤ/Ⓤ}
-        string=${string//ⓥ/Ⓥ}
-        string=${string//ⓦ/Ⓦ}
-        string=${string//ⓧ/Ⓧ}
-        string=${string//ⓨ/Ⓨ}
-        string=${string//ⓩ/Ⓩ}
-        string=${string//ⰰ/Ⰰ}
-        string=${string//ⰱ/Ⰱ}
-        string=${string//ⰲ/Ⰲ}
-        string=${string//ⰳ/Ⰳ}
-        string=${string//ⰴ/Ⰴ}
-        string=${string//ⰵ/Ⰵ}
-        string=${string//ⰶ/Ⰶ}
-        string=${string//ⰷ/Ⰷ}
-        string=${string//ⰸ/Ⰸ}
-        string=${string//ⰹ/Ⰹ}
-        string=${string//ⰺ/Ⰺ}
-        string=${string//ⰻ/Ⰻ}
-        string=${string//ⰼ/Ⰼ}
-        string=${string//ⰽ/Ⰽ}
-        string=${string//ⰾ/Ⰾ}
-        string=${string//ⰿ/Ⰿ}
-        string=${string//ⱀ/Ⱀ}
-        string=${string//ⱁ/Ⱁ}
-        string=${string//ⱂ/Ⱂ}
-        string=${string//ⱃ/Ⱃ}
-        string=${string//ⱄ/Ⱄ}
-        string=${string//ⱅ/Ⱅ}
-        string=${string//ⱆ/Ⱆ}
-        string=${string//ⱇ/Ⱇ}
-        string=${string//ⱈ/Ⱈ}
-        string=${string//ⱉ/Ⱉ}
-        string=${string//ⱊ/Ⱊ}
-        string=${string//ⱋ/Ⱋ}
-        string=${string//ⱌ/Ⱌ}
-        string=${string//ⱍ/Ⱍ}
-        string=${string//ⱎ/Ⱎ}
-        string=${string//ⱏ/Ⱏ}
-        string=${string//ⱐ/Ⱐ}
-        string=${string//ⱑ/Ⱑ}
-        string=${string//ⱒ/Ⱒ}
-        string=${string//ⱓ/Ⱓ}
-        string=${string//ⱔ/Ⱔ}
-        string=${string//ⱕ/Ⱕ}
-        string=${string//ⱖ/Ⱖ}
-        string=${string//ⱗ/Ⱗ}
-        string=${string//ⱘ/Ⱘ}
-        string=${string//ⱙ/Ⱙ}
-        string=${string//ⱚ/Ⱚ}
-        string=${string//ⱛ/Ⱛ}
-        string=${string//ⱜ/Ⱜ}
-        string=${string//ⱝ/Ⱝ}
-        string=${string//ⱞ/Ⱞ}
-        string=${string//ⱡ/Ⱡ}
-        string=${string//ⱥ/Ⱥ}
-        string=${string//ⱦ/Ⱦ}
-        string=${string//ⱨ/Ⱨ}
-        string=${string//ⱪ/Ⱪ}
-        string=${string//ⱬ/Ⱬ}
-        string=${string//ⱳ/Ⱳ}
-        string=${string//ⱶ/Ⱶ}
-        string=${string//ⲁ/Ⲁ}
-        string=${string//ⲃ/Ⲃ}
-        string=${string//ⲅ/Ⲅ}
-        string=${string//ⲇ/Ⲇ}
-        string=${string//ⲉ/Ⲉ}
-        string=${string//ⲋ/Ⲋ}
-        string=${string//ⲍ/Ⲍ}
-        string=${string//ⲏ/Ⲏ}
-        string=${string//ⲑ/Ⲑ}
-        string=${string//ⲓ/Ⲓ}
-        string=${string//ⲕ/Ⲕ}
-        string=${string//ⲗ/Ⲗ}
-        string=${string//ⲙ/Ⲙ}
-        string=${string//ⲛ/Ⲛ}
-        string=${string//ⲝ/Ⲝ}
-        string=${string//ⲟ/Ⲟ}
-        string=${string//ⲡ/Ⲡ}
-        string=${string//ⲣ/Ⲣ}
-        string=${string//ⲥ/Ⲥ}
-        string=${string//ⲧ/Ⲧ}
-        string=${string//ⲩ/Ⲩ}
-        string=${string//ⲫ/Ⲫ}
-        string=${string//ⲭ/Ⲭ}
-        string=${string//ⲯ/Ⲯ}
-        string=${string//ⲱ/Ⲱ}
-        string=${string//ⲳ/Ⲳ}
-        string=${string//ⲵ/Ⲵ}
-        string=${string//ⲷ/Ⲷ}
-        string=${string//ⲹ/Ⲹ}
-        string=${string//ⲻ/Ⲻ}
-        string=${string//ⲽ/Ⲽ}
-        string=${string//ⲿ/Ⲿ}
-        string=${string//ⳁ/Ⳁ}
-        string=${string//ⳃ/Ⳃ}
-        string=${string//ⳅ/Ⳅ}
-        string=${string//ⳇ/Ⳇ}
-        string=${string//ⳉ/Ⳉ}
-        string=${string//ⳋ/Ⳋ}
-        string=${string//ⳍ/Ⳍ}
-        string=${string//ⳏ/Ⳏ}
-        string=${string//ⳑ/Ⳑ}
-        string=${string//ⳓ/Ⳓ}
-        string=${string//ⳕ/Ⳕ}
-        string=${string//ⳗ/Ⳗ}
-        string=${string//ⳙ/Ⳙ}
-        string=${string//ⳛ/Ⳛ}
-        string=${string//ⳝ/Ⳝ}
-        string=${string//ⳟ/Ⳟ}
-        string=${string//ⳡ/Ⳡ}
-        string=${string//ⳣ/Ⳣ}
-        string=${string//ⳬ/Ⳬ}
-        string=${string//ⳮ/Ⳮ}
-        string=${string//ⳳ/Ⳳ}
-        string=${string//ⴀ/Ⴀ}
-        string=${string//ⴁ/Ⴁ}
-        string=${string//ⴂ/Ⴂ}
-        string=${string//ⴃ/Ⴃ}
-        string=${string//ⴄ/Ⴄ}
-        string=${string//ⴅ/Ⴅ}
-        string=${string//ⴆ/Ⴆ}
-        string=${string//ⴇ/Ⴇ}
-        string=${string//ⴈ/Ⴈ}
-        string=${string//ⴉ/Ⴉ}
-        string=${string//ⴊ/Ⴊ}
-        string=${string//ⴋ/Ⴋ}
-        string=${string//ⴌ/Ⴌ}
-        string=${string//ⴍ/Ⴍ}
-        string=${string//ⴎ/Ⴎ}
-        string=${string//ⴏ/Ⴏ}
-        string=${string//ⴐ/Ⴐ}
-        string=${string//ⴑ/Ⴑ}
-        string=${string//ⴒ/Ⴒ}
-        string=${string//ⴓ/Ⴓ}
-        string=${string//ⴔ/Ⴔ}
-        string=${string//ⴕ/Ⴕ}
-        string=${string//ⴖ/Ⴖ}
-        string=${string//ⴗ/Ⴗ}
-        string=${string//ⴘ/Ⴘ}
-        string=${string//ⴙ/Ⴙ}
-        string=${string//ⴚ/Ⴚ}
-        string=${string//ⴛ/Ⴛ}
-        string=${string//ⴜ/Ⴜ}
-        string=${string//ⴝ/Ⴝ}
-        string=${string//ⴞ/Ⴞ}
-        string=${string//ⴟ/Ⴟ}
-        string=${string//ⴠ/Ⴠ}
-        string=${string//ⴡ/Ⴡ}
-        string=${string//ⴢ/Ⴢ}
-        string=${string//ⴣ/Ⴣ}
-        string=${string//ⴤ/Ⴤ}
-        string=${string//ⴥ/Ⴥ}
-        string=${string//ⴧ/Ⴧ}
-        string=${string//ⴭ/Ⴭ}
-        string=${string//ꙁ/Ꙁ}
-        string=${string//ꙃ/Ꙃ}
-        string=${string//ꙅ/Ꙅ}
-        string=${string//ꙇ/Ꙇ}
-        string=${string//ꙉ/Ꙉ}
-        string=${string//ꙋ/Ꙋ}
-        string=${string//ꙍ/Ꙍ}
-        string=${string//ꙏ/Ꙏ}
-        string=${string//ꙑ/Ꙑ}
-        string=${string//ꙓ/Ꙓ}
-        string=${string//ꙕ/Ꙕ}
-        string=${string//ꙗ/Ꙗ}
-        string=${string//ꙙ/Ꙙ}
-        string=${string//ꙛ/Ꙛ}
-        string=${string//ꙝ/Ꙝ}
-        string=${string//ꙟ/Ꙟ}
-        string=${string//ꙡ/Ꙡ}
-        string=${string//ꙣ/Ꙣ}
-        string=${string//ꙥ/Ꙥ}
-        string=${string//ꙧ/Ꙧ}
-        string=${string//ꙩ/Ꙩ}
-        string=${string//ꙫ/Ꙫ}
-        string=${string//ꙭ/Ꙭ}
-        string=${string//ꚁ/Ꚁ}
-        string=${string//ꚃ/Ꚃ}
-        string=${string//ꚅ/Ꚅ}
-        string=${string//ꚇ/Ꚇ}
-        string=${string//ꚉ/Ꚉ}
-        string=${string//ꚋ/Ꚋ}
-        string=${string//ꚍ/Ꚍ}
-        string=${string//ꚏ/Ꚏ}
-        string=${string//ꚑ/Ꚑ}
-        string=${string//ꚓ/Ꚓ}
-        string=${string//ꚕ/Ꚕ}
-        string=${string//ꚗ/Ꚗ}
-        string=${string//ꚙ/Ꚙ}
-        string=${string//ꚛ/Ꚛ}
-        string=${string//ꜣ/Ꜣ}
-        string=${string//ꜥ/Ꜥ}
-        string=${string//ꜧ/Ꜧ}
-        string=${string//ꜩ/Ꜩ}
-        string=${string//ꜫ/Ꜫ}
-        string=${string//ꜭ/Ꜭ}
-        string=${string//ꜯ/Ꜯ}
-        string=${string//ꜳ/Ꜳ}
-        string=${string//ꜵ/Ꜵ}
-        string=${string//ꜷ/Ꜷ}
-        string=${string//ꜹ/Ꜹ}
-        string=${string//ꜻ/Ꜻ}
-        string=${string//ꜽ/Ꜽ}
-        string=${string//ꜿ/Ꜿ}
-        string=${string//ꝁ/Ꝁ}
-        string=${string//ꝃ/Ꝃ}
-        string=${string//ꝅ/Ꝅ}
-        string=${string//ꝇ/Ꝇ}
-        string=${string//ꝉ/Ꝉ}
-        string=${string//ꝋ/Ꝋ}
-        string=${string//ꝍ/Ꝍ}
-        string=${string//ꝏ/Ꝏ}
-        string=${string//ꝑ/Ꝑ}
-        string=${string//ꝓ/Ꝓ}
-        string=${string//ꝕ/Ꝕ}
-        string=${string//ꝗ/Ꝗ}
-        string=${string//ꝙ/Ꝙ}
-        string=${string//ꝛ/Ꝛ}
-        string=${string//ꝝ/Ꝝ}
-        string=${string//ꝟ/Ꝟ}
-        string=${string//ꝡ/Ꝡ}
-        string=${string//ꝣ/Ꝣ}
-        string=${string//ꝥ/Ꝥ}
-        string=${string//ꝧ/Ꝧ}
-        string=${string//ꝩ/Ꝩ}
-        string=${string//ꝫ/Ꝫ}
-        string=${string//ꝭ/Ꝭ}
-        string=${string//ꝯ/Ꝯ}
-        string=${string//ꝺ/Ꝺ}
-        string=${string//ꝼ/Ꝼ}
-        string=${string//ꝿ/Ꝿ}
-        string=${string//ꞁ/Ꞁ}
-        string=${string//ꞃ/Ꞃ}
-        string=${string//ꞅ/Ꞅ}
-        string=${string//ꞇ/Ꞇ}
-        string=${string//ꞌ/Ꞌ}
-        string=${string//ꞑ/Ꞑ}
-        string=${string//ꞓ/Ꞓ}
-        string=${string//ꞗ/Ꞗ}
-        string=${string//ꞙ/Ꞙ}
-        string=${string//ꞛ/Ꞛ}
-        string=${string//ꞝ/Ꞝ}
-        string=${string//ꞟ/Ꞟ}
-        string=${string//ꞡ/Ꞡ}
-        string=${string//ꞣ/Ꞣ}
-        string=${string//ꞥ/Ꞥ}
-        string=${string//ꞧ/Ꞧ}
-        string=${string//ꞩ/Ꞩ}
-        string=${string//ꞵ/Ꞵ}
-        string=${string//ꞷ/Ꞷ}
-        string=${string//ꭓ/Ꭓ}
-        string=${string//ꭰ/Ꭰ}
-        string=${string//ꭱ/Ꭱ}
-        string=${string//ꭲ/Ꭲ}
-        string=${string//ꭳ/Ꭳ}
-        string=${string//ꭴ/Ꭴ}
-        string=${string//ꭵ/Ꭵ}
-        string=${string//ꭶ/Ꭶ}
-        string=${string//ꭷ/Ꭷ}
-        string=${string//ꭸ/Ꭸ}
-        string=${string//ꭹ/Ꭹ}
-        string=${string//ꭺ/Ꭺ}
-        string=${string//ꭻ/Ꭻ}
-        string=${string//ꭼ/Ꭼ}
-        string=${string//ꭽ/Ꭽ}
-        string=${string//ꭾ/Ꭾ}
-        string=${string//ꭿ/Ꭿ}
-        string=${string//ꮀ/Ꮀ}
-        string=${string//ꮁ/Ꮁ}
-        string=${string//ꮂ/Ꮂ}
-        string=${string//ꮃ/Ꮃ}
-        string=${string//ꮄ/Ꮄ}
-        string=${string//ꮅ/Ꮅ}
-        string=${string//ꮆ/Ꮆ}
-        string=${string//ꮇ/Ꮇ}
-        string=${string//ꮈ/Ꮈ}
-        string=${string//ꮉ/Ꮉ}
-        string=${string//ꮊ/Ꮊ}
-        string=${string//ꮋ/Ꮋ}
-        string=${string//ꮌ/Ꮌ}
-        string=${string//ꮍ/Ꮍ}
-        string=${string//ꮎ/Ꮎ}
-        string=${string//ꮏ/Ꮏ}
-        string=${string//ꮐ/Ꮐ}
-        string=${string//ꮑ/Ꮑ}
-        string=${string//ꮒ/Ꮒ}
-        string=${string//ꮓ/Ꮓ}
-        string=${string//ꮔ/Ꮔ}
-        string=${string//ꮕ/Ꮕ}
-        string=${string//ꮖ/Ꮖ}
-        string=${string//ꮗ/Ꮗ}
-        string=${string//ꮘ/Ꮘ}
-        string=${string//ꮙ/Ꮙ}
-        string=${string//ꮚ/Ꮚ}
-        string=${string//ꮛ/Ꮛ}
-        string=${string//ꮜ/Ꮜ}
-        string=${string//ꮝ/Ꮝ}
-        string=${string//ꮞ/Ꮞ}
-        string=${string//ꮟ/Ꮟ}
-        string=${string//ꮠ/Ꮠ}
-        string=${string//ꮡ/Ꮡ}
-        string=${string//ꮢ/Ꮢ}
-        string=${string//ꮣ/Ꮣ}
-        string=${string//ꮤ/Ꮤ}
-        string=${string//ꮥ/Ꮥ}
-        string=${string//ꮦ/Ꮦ}
-        string=${string//ꮧ/Ꮧ}
-        string=${string//ꮨ/Ꮨ}
-        string=${string//ꮩ/Ꮩ}
-        string=${string//ꮪ/Ꮪ}
-        string=${string//ꮫ/Ꮫ}
-        string=${string//ꮬ/Ꮬ}
-        string=${string//ꮭ/Ꮭ}
-        string=${string//ꮮ/Ꮮ}
-        string=${string//ꮯ/Ꮯ}
-        string=${string//ꮰ/Ꮰ}
-        string=${string//ꮱ/Ꮱ}
-        string=${string//ꮲ/Ꮲ}
-        string=${string//ꮳ/Ꮳ}
-        string=${string//ꮴ/Ꮴ}
-        string=${string//ꮵ/Ꮵ}
-        string=${string//ꮶ/Ꮶ}
-        string=${string//ꮷ/Ꮷ}
-        string=${string//ꮸ/Ꮸ}
-        string=${string//ꮹ/Ꮹ}
-        string=${string//ꮺ/Ꮺ}
-        string=${string//ꮻ/Ꮻ}
-        string=${string//ꮼ/Ꮼ}
-        string=${string//ꮽ/Ꮽ}
-        string=${string//ꮾ/Ꮾ}
-        string=${string//ꮿ/Ꮿ}
-        string=${string//ａ/Ａ}
-        string=${string//ｂ/Ｂ}
-        string=${string//ｃ/Ｃ}
-        string=${string//ｄ/Ｄ}
-        string=${string//ｅ/Ｅ}
-        string=${string//ｆ/Ｆ}
-        string=${string//ｇ/Ｇ}
-        string=${string//ｈ/Ｈ}
-        string=${string//ｉ/Ｉ}
-        string=${string//ｊ/Ｊ}
-        string=${string//ｋ/Ｋ}
-        string=${string//ｌ/Ｌ}
-        string=${string//ｍ/Ｍ}
-        string=${string//ｎ/Ｎ}
-        string=${string//ｏ/Ｏ}
-        string=${string//ｐ/Ｐ}
-        string=${string//ｑ/Ｑ}
-        string=${string//ｒ/Ｒ}
-        string=${string//ｓ/Ｓ}
-        string=${string//ｔ/Ｔ}
-        string=${string//ｕ/Ｕ}
-        string=${string//ｖ/Ｖ}
-        string=${string//ｗ/Ｗ}
-        string=${string//ｘ/Ｘ}
-        string=${string//ｙ/Ｙ}
-        string=${string//ｚ/Ｚ}
-        string=${string//𐐨/𐐀}
-        string=${string//𐐩/𐐁}
-        string=${string//𐐪/𐐂}
-        string=${string//𐐫/𐐃}
-        string=${string//𐐬/𐐄}
-        string=${string//𐐭/𐐅}
-        string=${string//𐐮/𐐆}
-        string=${string//𐐯/𐐇}
-        string=${string//𐐰/𐐈}
-        string=${string//𐐱/𐐉}
-        string=${string//𐐲/𐐊}
-        string=${string//𐐳/𐐋}
-        string=${string//𐐴/𐐌}
-        string=${string//𐐵/𐐍}
-        string=${string//𐐶/𐐎}
-        string=${string//𐐷/𐐏}
-        string=${string//𐐸/𐐐}
-        string=${string//𐐹/𐐑}
-        string=${string//𐐺/𐐒}
-        string=${string//𐐻/𐐓}
-        string=${string//𐐼/𐐔}
-        string=${string//𐐽/𐐕}
-        string=${string//𐐾/𐐖}
-        string=${string//𐐿/𐐗}
-        string=${string//𐑀/𐐘}
-        string=${string//𐑁/𐐙}
-        string=${string//𐑂/𐐚}
-        string=${string//𐑃/𐐛}
-        string=${string//𐑄/𐐜}
-        string=${string//𐑅/𐐝}
-        string=${string//𐑆/𐐞}
-        string=${string//𐑇/𐐟}
-        string=${string//𐑈/𐐠}
-        string=${string//𐑉/𐐡}
-        string=${string//𐑊/𐐢}
-        string=${string//𐑋/𐐣}
-        string=${string//𐑌/𐐤}
-        string=${string//𐑍/𐐥}
-        string=${string//𐑎/𐐦}
-        string=${string//𐑏/𐐧}
-        string=${string//𐓘/𐒰}
-        string=${string//𐓙/𐒱}
-        string=${string//𐓚/𐒲}
-        string=${string//𐓛/𐒳}
-        string=${string//𐓜/𐒴}
-        string=${string//𐓝/𐒵}
-        string=${string//𐓞/𐒶}
-        string=${string//𐓟/𐒷}
-        string=${string//𐓠/𐒸}
-        string=${string//𐓡/𐒹}
-        string=${string//𐓢/𐒺}
-        string=${string//𐓣/𐒻}
-        string=${string//𐓤/𐒼}
-        string=${string//𐓥/𐒽}
-        string=${string//𐓦/𐒾}
-        string=${string//𐓧/𐒿}
-        string=${string//𐓨/𐓀}
-        string=${string//𐓩/𐓁}
-        string=${string//𐓪/𐓂}
-        string=${string//𐓫/𐓃}
-        string=${string//𐓬/𐓄}
-        string=${string//𐓭/𐓅}
-        string=${string//𐓮/𐓆}
-        string=${string//𐓯/𐓇}
-        string=${string//𐓰/𐓈}
-        string=${string//𐓱/𐓉}
-        string=${string//𐓲/𐓊}
-        string=${string//𐓳/𐓋}
-        string=${string//𐓴/𐓌}
-        string=${string//𐓵/𐓍}
-        string=${string//𐓶/𐓎}
-        string=${string//𐓷/𐓏}
-        string=${string//𐓸/𐓐}
-        string=${string//𐓹/𐓑}
-        string=${string//𐓺/𐓒}
-        string=${string//𐓻/𐓓}
-        string=${string//𐳀/𐲀}
-        string=${string//𐳁/𐲁}
-        string=${string//𐳂/𐲂}
-        string=${string//𐳃/𐲃}
-        string=${string//𐳄/𐲄}
-        string=${string//𐳅/𐲅}
-        string=${string//𐳆/𐲆}
-        string=${string//𐳇/𐲇}
-        string=${string//𐳈/𐲈}
-        string=${string//𐳉/𐲉}
-        string=${string//𐳊/𐲊}
-        string=${string//𐳋/𐲋}
-        string=${string//𐳌/𐲌}
-        string=${string//𐳍/𐲍}
-        string=${string//𐳎/𐲎}
-        string=${string//𐳏/𐲏}
-        string=${string//𐳐/𐲐}
-        string=${string//𐳑/𐲑}
-        string=${string//𐳒/𐲒}
-        string=${string//𐳓/𐲓}
-        string=${string//𐳔/𐲔}
-        string=${string//𐳕/𐲕}
-        string=${string//𐳖/𐲖}
-        string=${string//𐳗/𐲗}
-        string=${string//𐳘/𐲘}
-        string=${string//𐳙/𐲙}
-        string=${string//𐳚/𐲚}
-        string=${string//𐳛/𐲛}
-        string=${string//𐳜/𐲜}
-        string=${string//𐳝/𐲝}
-        string=${string//𐳞/𐲞}
-        string=${string//𐳟/𐲟}
-        string=${string//𐳠/𐲠}
-        string=${string//𐳡/𐲡}
-        string=${string//𐳢/𐲢}
-        string=${string//𐳣/𐲣}
-        string=${string//𐳤/𐲤}
-        string=${string//𐳥/𐲥}
-        string=${string//𐳦/𐲦}
-        string=${string//𐳧/𐲧}
-        string=${string//𐳨/𐲨}
-        string=${string//𐳩/𐲩}
-        string=${string//𐳪/𐲪}
-        string=${string//𐳫/𐲫}
-        string=${string//𐳬/𐲬}
-        string=${string//𐳭/𐲭}
-        string=${string//𐳮/𐲮}
-        string=${string//𐳯/𐲯}
-        string=${string//𐳰/𐲰}
-        string=${string//𐳱/𐲱}
-        string=${string//𐳲/𐲲}
-        string=${string//𑣀/𑢠}
-        string=${string//𑣁/𑢡}
-        string=${string//𑣂/𑢢}
-        string=${string//𑣃/𑢣}
-        string=${string//𑣄/𑢤}
-        string=${string//𑣅/𑢥}
-        string=${string//𑣆/𑢦}
-        string=${string//𑣇/𑢧}
-        string=${string//𑣈/𑢨}
-        string=${string//𑣉/𑢩}
-        string=${string//𑣊/𑢪}
-        string=${string//𑣋/𑢫}
-        string=${string//𑣌/𑢬}
-        string=${string//𑣍/𑢭}
-        string=${string//𑣎/𑢮}
-        string=${string//𑣏/𑢯}
-        string=${string//𑣐/𑢰}
-        string=${string//𑣑/𑢱}
-        string=${string//𑣒/𑢲}
-        string=${string//𑣓/𑢳}
-        string=${string//𑣔/𑢴}
-        string=${string//𑣕/𑢵}
-        string=${string//𑣖/𑢶}
-        string=${string//𑣗/𑢷}
-        string=${string//𑣘/𑢸}
-        string=${string//𑣙/𑢹}
-        string=${string//𑣚/𑢺}
-        string=${string//𑣛/𑢻}
-        string=${string//𑣜/𑢼}
-        string=${string//𑣝/𑢽}
-        string=${string//𑣞/𑢾}
-        string=${string//𑣟/𑢿}
-        string=${string//𞤢/𞤀}
-        string=${string//𞤣/𞤁}
-        string=${string//𞤤/𞤂}
-        string=${string//𞤥/𞤃}
-        string=${string//𞤦/𞤄}
-        string=${string//𞤧/𞤅}
-        string=${string//𞤨/𞤆}
-        string=${string//𞤩/𞤇}
-        string=${string//𞤪/𞤈}
-        string=${string//𞤫/𞤉}
-        string=${string//𞤬/𞤊}
-        string=${string//𞤭/𞤋}
-        string=${string//𞤮/𞤌}
-        string=${string//𞤯/𞤍}
-        string=${string//𞤰/𞤎}
-        string=${string//𞤱/𞤏}
-        string=${string//𞤲/𞤐}
-        string=${string//𞤳/𞤑}
-        string=${string//𞤴/𞤒}
-        string=${string//𞤵/𞤓}
-        string=${string//𞤶/𞤔}
-        string=${string//𞤷/𞤕}
-        string=${string//𞤸/𞤖}
-        string=${string//𞤹/𞤗}
-        string=${string//𞤺/𞤘}
-        string=${string//𞤻/𞤙}
-        string=${string//𞤼/𞤚}
-        string=${string//𞤽/𞤛}
-        string=${string//𞤾/𞤜}
-        string=${string//𞤿/𞤝}
-        string=${string//𞥀/𞤞}
-        string=${string//𞥁/𞤟}
-        string=${string//𞥂/𞤠}
-        string=${string//𞥃/𞤡}
     fi
 
     local "${1-}" && assign::value "$1" "$string"
 }
-
-if [[ "${BASH_VERSINFO[0]}" -lt 4 ]] || [[ "${BASH_VERSINFO[0]}" -eq 4 && "${BASH_VERSINFO[1]}" -lt 2 ]]; then
-    # Bash before 4.2 has no built-in case conversion; use the fallback.
-    string::toUpper() {
-        string::toUpperFallback "$1" "$2"
-    }
-fi
 
 
 # Trim leading and trailing whitespace from a string.
