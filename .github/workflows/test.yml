@@ -35,15 +35,23 @@ jobs:
       - name: ShellCheck
         run: |
           shellcheck --version
-          shellcheck src/aws-resource-list test/smoke-test
+          shellcheck src/aws-resource-list test/smoke-test test/run-tests test/check-cli-arguments test/fake-bin/aws test/fake-bin/getent
 
       # The built file must run without bpm, so it is left out of PATH. The
-      # smoke test makes no AWS calls.
+      # tests use a fake aws command and make no AWS calls.
       - name: Smoke test
         run: env PATH=/usr/bin:/bin test/smoke-test
 
-      - name: Smoke test on Bash 3.2
-        run: docker run --rm -v "$PWD:$PWD" -w "$PWD" bash:3.2 test/smoke-test
+      - name: Tests
+        run: env PATH=/usr/bin:/bin test/run-tests
 
-      - name: Smoke test on Bash 5.3
-        run: docker run --rm -v "$PWD:$PWD" -w "$PWD" bash:5.3 test/smoke-test
+      - name: Tests on Bash 3.2
+        run: docker run --rm -v "$PWD:$PWD" -w "$PWD" bash:3.2 sh -c 'apk add --no-cache jq > /dev/null && test/smoke-test && test/run-tests'
+
+      - name: Tests on Bash 5.3
+        run: docker run --rm -v "$PWD:$PWD" -w "$PWD" bash:5.3 sh -c 'apk add --no-cache jq > /dev/null && test/smoke-test && test/run-tests'
+
+      # The real AWS CLI checks the commands and options. With no network,
+      # nothing reaches AWS.
+      - name: Check AWS CLI arguments
+        run: docker run --rm --network none -v "$PWD:$PWD" -w "$PWD" --entrypoint bash amazon/aws-cli test/check-cli-arguments

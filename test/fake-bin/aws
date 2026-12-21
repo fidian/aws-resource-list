@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# A fake "aws" command for the tests. It never calls AWS.
+#
+# Every call is appended to $FAKE_AWS_LOG as "REGION<TAB>ARGS", where REGION
+# is $AWS_REGION (or "-") and ARGS are the arguments joined with spaces.
+#
+# Responses come from $FAKE_AWS_RESPONSES. Each line is "KEY<TAB>RESPONSE".
+# The first KEY that matches wins, trying these in order:
+#
+#   REGION ARGS             us-east-1 ecs list-services --cluster arn:...
+#   ARGS                    ecs list-services --cluster arn:...
+#   REGION SERVICE COMMAND  us-east-1 ec2 describe-instances
+#   SERVICE COMMAND         ec2 describe-instances
+#
+# A RESPONSE of "!CODE MESSAGE" writes MESSAGE to stderr and exits with
+# CODE, like the AWS CLI does for errors. Anything else is written to
+# stdout. When nothing matches, "{}" is written.
+#
+# The contents of "file://PATH" arguments are appended to $FAKE_AWS_INPUT.
+# $AWS_ACCESS_KEY_ID is appended to $FAKE_AWS_KEY_LOG for every call.
+
+set -eu
+
+region=${AWS_REGION:--}
+args="$*"
+printf '%s\t%s\n' "$region" "$args" >> "${FAKE_AWS_LOG:-/dev/null}"
+printf '%s\n' "${AWS_ACCESS_KEY_ID-}" >> "${FAKE_AWS_KEY_LOG:-/dev/null}"
+
+for arg in "$@"; do
+    if [[ "$arg" == file://* ]]; then
+        cat "${arg#file://}" >> "${FAKE_AWS_INPUT:-/dev/null}"
+    fi
+done
+
+response='{}'
+
+if [[ -n "${FAKE_AWS_RESPONSES-}" ]]; then
+    for key in "$region $args" "$args" "$region ${1-} ${2-}" "${1-} ${2-}"; do
+        if line=$(awk -F '\t' -v key="$key" '$1 == key { print; found = 1; exit } END { exit !found }' "$FAKE_AWS_RESPONSES"); then
+            response=${line#*$'\t'}
+            break
+        fi
+    done
+fi
+
+if [[ "$response" == "!"* ]]; then
+    response=${response#!}
+    printf '\n%s\n' "${response#* }" >&2
+    exit "${response%% *}"
+fi
+
+printf '%s\n' "$response"

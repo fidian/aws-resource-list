@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Checks every call in test/expected-calls.txt against the real AWS CLI,
+# so a renamed command or option is found. Run it in the AWS CLI image
+# with no network, so nothing reaches AWS:
+#
+#   docker run --rm --network none -v "$PWD:$PWD" -w "$PWD" \
+#       --entrypoint bash amazon/aws-cli test/check-cli-arguments
+#
+# Each call must get past argument checks and fail only when it connects.
+
+set -eu
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+AWS_ACCESS_KEY_ID=not-a-real-key
+AWS_SECRET_ACCESS_KEY=not-a-real-secret
+AWS_REGION=us-east-1
+AWS_MAX_ATTEMPTS=1
+AWS_PAGER=
+export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_REGION AWS_MAX_ATTEMPTS AWS_PAGER
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# $@ - Arguments for aws.
+check() {
+    local out
+
+    out=$(aws "$@" --cli-connect-timeout 1 2>&1 < /dev/null) || :
+
+    case "$out" in
+        *"Could not connect to the endpoint URL"*)
+            ;;
+
+        *)
+            echo "FAIL: aws $*"
+            echo "$out" | tail -n 3
+            return 1
+            ;;
+    esac
+}
+
+aws --version
+cut -f 2 test/expected-calls.txt | sort -u > "$tmp/calls"
+
+# The MFA code is passed in a file.
+echo '{"SerialNumber":"arn:aws:iam::123456789012:mfa/phone","TokenCode":"123456"}' > "$tmp/mfa.json"
+{
+    echo "sts get-session-token --cli-input-json file://$tmp/mfa.json"
+    echo "sts assume-role --role-arn arn:aws:iam::123456789012:role/auditor --role-session-name aws-resource-list"
+    echo "iam list-mfa-devices"
+} >> "$tmp/calls"
+
+count=0
+pids=()
+
+while IFS= read -r line; do
+    count=$((count + 1))
+
+    # Arguments in test/expected-calls.txt have no spaces.
+    # shellcheck disable=SC2086
+    check $line > "$tmp/result.$count" &
+    pids[${#pids[@]}]=$!
+
+    if [[ "${#pids[@]}" -ge 8 ]]; then
+        wait "${pids[0]}" || :
+        pids=( "${pids[@]:1}" )
+    fi
+done < "$tmp/calls"
+
+wait
+failures=$(cat "$tmp"/result.* | grep -c '^FAIL' || :)
+cat "$tmp"/result.*
+echo "$count calls checked, $failures failed"
+[[ "$failures" -eq 0 ]]

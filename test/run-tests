@@ -1,0 +1,333 @@
+#!/usr/bin/env bash
+# Runs the built aws-resource-list file against a fake "aws" command
+# (test/fake-bin/aws), so no AWS account or credentials are needed. Needs
+# jq. Works with Bash 3.2 and newer.
+#
+# test/responses.tsv has a response for every AWS call, shaped like the
+# AWS CLI output. A full scan of "global" and "us-east-1" must make exactly
+# the calls in test/expected-calls.txt and write test/expected-output.txt.
+#
+# After changing what is scanned, update the expected files with:
+#
+#   test/run-tests --update
+
+set -eu
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+root=$PWD
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+passed=0
+failed=0
+update=false
+
+if [[ "${1-}" == "--update" ]]; then
+    update=true
+fi
+
+# Header lines and the responses that every run needs.
+cat > "$tmp/base.tsv" << 'EOF'
+sts get-caller-identity	{"UserId":"AIDAEXAMPLE","Account":"123456789012","Arn":"arn:aws:iam::123456789012:user/tester"}
+iam list-account-aliases	{"AccountAliases":["example-alias"]}
+ec2 describe-regions --all-regions --region us-east-1	{"Regions":[{"RegionName":"us-west-2","OptInStatus":"opt-in-not-required"},{"RegionName":"us-east-1","OptInStatus":"opt-in-not-required"},{"RegionName":"af-south-1","OptInStatus":"not-opted-in"},{"RegionName":"ap-east-1","OptInStatus":"opted-in"}]}
+EOF
+
+# Runs aws-resource-list with the fake aws command.
+#
+# $1    - Responses file.
+# $2-$@ - Arguments.
+#
+# Sets $out, $err and $status. The calls are in $tmp/log. "--parallel=32" is
+# added first, so the tests are faster and a --parallel argument still wins.
+run() {
+    local responses
+
+    responses=$1
+    shift
+    rm -f "$tmp/log" "$tmp/keys" "$tmp/input"
+    touch "$tmp/log" "$tmp/keys" "$tmp/input"
+    status=0
+    env PATH="$root/test/fake-bin:$PATH" FAKE_AWS_LOG="$tmp/log" \
+        FAKE_AWS_KEY_LOG="$tmp/keys" FAKE_AWS_INPUT="$tmp/input" \
+        FAKE_AWS_RESPONSES="$responses" \
+        "$root/aws-resource-list" --parallel=32 "$@" < "${STDIN:-/dev/null}" > "$tmp/out" 2> "$tmp/err" || status=$?
+    out=$(cat "$tmp/out")
+    err=$(cat "$tmp/err")
+}
+
+pass() {
+    passed=$((passed + 1))
+    echo "ok - $1"
+}
+
+fail() {
+    failed=$((failed + 1))
+    echo "not ok - $1"
+    shift
+
+    for line in "$@"; do
+        echo "#   $line"
+    done
+}
+
+# $1 - Test name
+# $2 - Expected
+# $3 - Actual
+same() {
+    if [[ "$2" == "$3" ]]; then
+        pass "$1"
+    else
+        fail "$1" "expected: $2" "actual:   $3"
+    fi
+}
+
+# $1 - Test name
+# $2 - Text
+# $3 - Expected part
+has() {
+    if [[ "$2" == *"$3"* ]]; then
+        pass "$1"
+    else
+        fail "$1" "missing: $3" "in: $2"
+    fi
+}
+
+# $1 - Test name
+# $2 - Text
+# $3 - Unwanted part
+lacks() {
+    if [[ "$2" != *"$3"* ]]; then
+        pass "$1"
+    else
+        fail "$1" "unwanted: $3" "in: $2"
+    fi
+}
+
+# Responses file: the base responses, then the arguments as lines.
+responses() {
+    printf '%s\n' "$@" > "$tmp/responses.tsv"
+    cat "$tmp/base.tsv" >> "$tmp/responses.tsv"
+}
+
+# Responses file: the given lines first, so they win, then everything in
+# test/responses.tsv.
+responsesFull() {
+    printf '%s\n' "$@" > "$tmp/responses.tsv"
+    cat "$tmp/base.tsv" "$root/test/responses.tsv" >> "$tmp/responses.tsv"
+}
+
+
+# Full scan: every resource type, its arguments and its output.
+responsesFull
+run "$tmp/responses.tsv" --regions=global,us-east-1
+same "full scan: exit status" 0 "$status"
+same "full scan: no messages" "" "$err"
+LC_ALL=C sort "$tmp/log" > "$tmp/calls"
+LC_ALL=C sort "$tmp/out" > "$tmp/output"
+
+if [[ "$update" == true ]]; then
+    cp "$tmp/calls" test/expected-calls.txt
+    cp "$tmp/output" test/expected-output.txt
+fi
+
+if diff -u test/expected-calls.txt "$tmp/calls" > "$tmp/diff"; then
+    pass "full scan: AWS calls and arguments"
+else
+    fail "full scan: AWS calls and arguments" "$(cat "$tmp/diff")"
+fi
+
+if diff -u test/expected-output.txt "$tmp/output" > "$tmp/diff"; then
+    pass "full scan: output"
+else
+    fail "full scan: output" "$(cat "$tmp/diff")"
+fi
+
+same "full scan: header" "Account ID:	123456789012
+Alias:	example-alias
+Regions:	global,us-east-1" "$(head -n 3 "$tmp/out")"
+lacks "full scan: no null values" "$out" "null"
+has "full scan: global resources have no region" "$out" "fake_arn:aws:route53::123456789012:hostedZone:"
+has "full scan: regional resources have the region" "$out" "fake_arn:aws:ec2:us-east-1:123456789012:instance:"
+has "full scan: global calls use us-east-1" "$(cat "$tmp/log")" "us-east-1	iam list-users"
+has "full scan: Global Accelerator uses us-west-2" "$(cat "$tmp/log")" "globalaccelerator list-accelerators --region us-west-2"
+lacks "full scan: deleted stacks are left out" "$out" "stack/gone"
+lacks "full scan: pending SNS subscriptions are left out" "$out" "PendingConfirmation"
+lacks "full scan: AWS managed prefix lists are left out" "$out" "pl-aws"
+lacks "full scan: AWS managed KMS keys are left out" "$out" "aws-key"
+lacks "full scan: AWS managed KMS aliases are left out" "$out" "alias/aws/"
+lacks "full scan: AWS AppStream images are left out" "$out" "image/AppStream"
+has "full scan: second page from a manual paging loop" "$out" "deliveryStream:stream-b"
+has "full scan: rules on custom event buses" "$out" "rule/orders/created"
+lacks "full scan: the default event bus is left out" "$out" "event-bus/default"
+
+# No resources at all. Keys missing from responses must not break jq.
+responses
+run "$tmp/responses.tsv" --regions=global,us-east-1
+same "empty: exit status" 0 "$status"
+same "empty: no messages" "" "$err"
+same "empty: only the header" 3 "$(grep -c . "$tmp/out")"
+
+# Default regions: "global" and enabled regions, sorted.
+responses
+run "$tmp/responses.tsv"
+same "default regions: exit status" 0 "$status"
+has "default regions: header" "$out" "Regions:	global,ap-east-1,us-east-1,us-west-2"
+lacks "default regions: regions that are not enabled are skipped" "$(cat "$tmp/log")" "af-south-1"
+has "default regions: opted-in regions are scanned" "$(cat "$tmp/log")" "ap-east-1	ec2 describe-instances"
+
+# A region that is not enabled in the account.
+responses
+run "$tmp/responses.tsv" --regions=af-south-1,us-west-2
+same "region not enabled: exit status" 0 "$status"
+same "region not enabled: warning" "aws-resource-list: warning: af-south-1 is not enabled in this account; skipping it." "$err"
+lacks "region not enabled: no calls" "$(cat "$tmp/log")" "af-south-1	"
+has "region not enabled: other regions are scanned" "$(cat "$tmp/log")" "us-west-2	ec2 describe-instances"
+
+# Only regions that are not enabled.
+responses
+run "$tmp/responses.tsv" --regions=af-south-1
+same "no regions left: exit status" 1 "$status"
+has "no regions left: message" "$err" "No regions to scan."
+
+# Unknown and invalid regions.
+responses
+run "$tmp/responses.tsv" --regions=us-fake-1
+same "unknown region: exit status" 1 "$status"
+same "unknown region: message" "Unknown region: us-fake-1" "$err"
+run "$tmp/responses.tsv" '--regions=us-east-1;ls'
+same "invalid region: exit status" 1 "$status"
+same "invalid region: message" "Invalid region name: us-east-1;ls" "$err"
+lacks "invalid region: no scan" "$(cat "$tmp/log")" "describe-instances"
+
+# Services without an endpoint in a region are not called.
+responses
+export FAKE_GETENT_MISSING="ec2.us-east-1.amazonaws.com monitoring.us-east-1.amazonaws.com"
+run "$tmp/responses.tsv" --regions=us-east-1
+unset FAKE_GETENT_MISSING
+same "service not in region: exit status" 0 "$status"
+lacks "service not in region: EC2 skipped" "$(cat "$tmp/log")" "ec2 describe-instances"
+lacks "service not in region: CloudWatch skipped" "$(cat "$tmp/log")" "cloudwatch describe-alarms"
+has "service not in region: others called" "$(cat "$tmp/log")" "lambda list-functions"
+
+# Access denied: a warning, then the scan goes on.
+responsesFull \
+    "us-east-1 ec2 describe-instances	!254 An error occurred (UnauthorizedOperation) when calling the DescribeInstances operation: You are not authorized to perform this operation." \
+    "iam list-users	!254 An error occurred (AccessDenied) when calling the ListUsers operation: User: arn:aws:iam::123456789012:user/tester is not authorized to perform: iam:ListUsers" \
+    "glue get-jobs	!254 An error occurred (AccessDeniedException) when calling the GetJobs operation: Access denied"
+run "$tmp/responses.tsv" --regions=global,us-east-1
+same "access denied: exit status" 0 "$status"
+same "access denied: warnings" "aws-resource-list: warning: global: aws iam list-users: access denied
+aws-resource-list: warning: us-east-1: aws ec2 describe-instances: access denied
+aws-resource-list: warning: us-east-1: aws glue get-jobs: access denied" "$(LC_ALL=C sort "$tmp/err")"
+lacks "access denied: no instances" "$out" "ec2:us-east-1:123456789012:instance:"
+has "access denied: other resources" "$out" ":volume:volumeId-1"
+
+# Errors for services that are not available are skipped quietly.
+responsesFull \
+    "us-east-1 lambda list-functions	!255 Could not connect to the endpoint URL: \"https://lambda.us-east-1.amazonaws.com/\"" \
+    "us-east-1 ec2 describe-fpga-images	!254 An error occurred (InvalidAction) when calling the DescribeFpgaImages operation: The action DescribeFpgaImages is not valid for this web service." \
+    "us-east-1 sqs list-queues	!254 An error occurred (OptInRequired) when calling the ListQueues operation: You are not subscribed to this service." \
+    "us-east-1 gamelift list-fleets	!254 An error occurred (UnsupportedRegionException) when calling the ListFleets operation: This region is not supported."
+run "$tmp/responses.tsv" --regions=us-east-1
+same "unavailable service: exit status" 0 "$status"
+same "unavailable service: no messages" "" "$err"
+lacks "unavailable service: no functions" "$out" "lambda:us-east-1"
+has "unavailable service: other resources" "$out" ":volume:volumeId-1"
+
+# Other errors are reported, the scan goes on and the exit status is 1.
+responsesFull \
+    "us-east-1 ec2 describe-volumes	!254 An error occurred (InternalError) when calling the DescribeVolumes operation (reached max retries: 2): An internal error has occurred" \
+    "us-east-1 sqs list-queues	this is not JSON"
+run "$tmp/responses.tsv" --regions=us-east-1
+same "other errors: exit status" 1 "$status"
+has "other errors: AWS error" "$err" "aws-resource-list: error: us-east-1: aws ec2 describe-volumes: An error occurred (InternalError) when calling the DescribeVolumes operation (reached max retries: 2): An internal error has occurred"
+has "other errors: bad JSON" "$err" "aws-resource-list: error: us-east-1: aws sqs list-queues: unexpected response"
+has "other errors: summary" "$err" "aws-resource-list: 2 AWS calls failed; the list is incomplete."
+has "other errors: other resources" "$out" "instance:instanceId-1"
+
+# No credentials.
+responses "sts get-caller-identity	!253 Unable to locate credentials. You can configure credentials by running \"aws configure\"."
+run "$tmp/responses.tsv"
+same "no credentials: exit status" 1 "$status"
+has "no credentials: message" "$err" "Unable to get the account ID. Check your AWS credentials."
+same "no credentials: no other calls" "-	sts get-caller-identity" "$(cat "$tmp/log")"
+
+# Options.
+responses
+run "$tmp/responses.tsv" --role=auditor
+same "--role without --account: exit status" 1 "$status"
+same "--role without --account: message" "Must use --role with --account." "$err"
+same "--role without --account: no calls" "" "$(cat "$tmp/log")"
+run "$tmp/responses.tsv" --account=12345678901x
+same "--account not a number: exit status" 1 "$status"
+run "$tmp/responses.tsv" --account=999999999999 --regions=global
+same "--account mismatch: exit status" 1 "$status"
+same "--account mismatch: message" "The credentials are for account 123456789012, not 999999999999." "$err"
+run "$tmp/responses.tsv" --account=123456789012 --regions=global
+same "--account match: exit status" 0 "$status"
+run "$tmp/responses.tsv" --parallel=abc
+same "--parallel=abc: exit status" 1 "$status"
+same "--parallel=abc: message" "--parallel must be a number, 1 or more: abc" "$err"
+# shellcheck disable=SC2016
+run "$tmp/responses.tsv" '--parallel=a[$(touch '"$tmp"'/pwned)]'
+same "--parallel is not evaluated: exit status" 1 "$status"
+same "--parallel is not evaluated: no command ran" false "$([[ -e "$tmp/pwned" ]] && echo true || echo false)"
+run "$tmp/responses.tsv" --parallel=0
+same "--parallel=0: exit status" 1 "$status"
+run "$tmp/responses.tsv" --region=us-east-1
+same "unknown option: exit status" 1 "$status"
+same "unknown option: message" "Unknown option: --region=us-east-1 (see --help)" "$err"
+run "$tmp/responses.tsv" --help
+same "--help: exit status" 0 "$status"
+has "--help: text" "$out" "--regions=REGION1,REGION2,..."
+same "--help: no calls" "" "$(cat "$tmp/log")"
+status=0
+out=$(cd "$root" && bash aws-resource-list --help 2>&1) || status=$?
+same "--help without a directory in the path: exit status" 0 "$status"
+has "--help without a directory in the path: text" "$out" "AWS Resource List"
+
+# Assume a role. The new credentials are used and never written out.
+credentials='{"Credentials":{"AccessKeyId":"ASIAROLEKEY","SecretAccessKey":"role-secret-key","SessionToken":"role-session-token","Expiration":"2026-01-01T00:00:00Z"}}'
+responses "sts assume-role --role-arn arn:aws:iam::123456789012:role/auditor --role-session-name aws-resource-list	$credentials"
+run "$tmp/responses.tsv" --account=123456789012 --role=auditor --regions=global
+same "--role: exit status" 0 "$status"
+same "--role: assume-role is the first call" "-	sts assume-role --role-arn arn:aws:iam::123456789012:role/auditor --role-session-name aws-resource-list" "$(head -n 1 "$tmp/log")"
+same "--role: later calls use the role" "ASIAROLEKEY" "$(sed -n 2p "$tmp/keys")"
+same "--role: every later call uses the role" 1 "$(sed 1d "$tmp/keys" | LC_ALL=C sort -u | grep -c .)"
+lacks "--role: secret not in output" "$out$err" "role-secret-key"
+lacks "--role: token not in output" "$out$err" "role-session-token"
+lacks "--role: secret not in arguments" "$(cat "$tmp/log")" "role-secret"
+lacks "--role: token not in arguments" "$(cat "$tmp/log")" "role-session-token"
+
+responses "sts assume-role	!254 An error occurred (AccessDenied) when calling the AssumeRole operation: User: arn:aws:iam::123456789012:user/tester is not authorized to perform: sts:AssumeRole"
+run "$tmp/responses.tsv" --account=123456789012 --role=auditor
+same "--role denied: exit status" 1 "$status"
+has "--role denied: message" "$err" "Unable to assume arn:aws:iam::123456789012:role/auditor:"
+has "--role denied: AWS error" "$err" "not authorized to perform: sts:AssumeRole"
+same "--role denied: no scan" 1 "$(grep -c . "$tmp/log")"
+
+# MFA. The code is passed in a file, not as an argument.
+responses \
+    "iam list-mfa-devices	{\"MFADevices\":[{\"UserName\":\"tester\",\"SerialNumber\":\"arn:aws:iam::123456789012:mfa/phone\"}]}" \
+    "sts get-session-token	${credentials//ROLE/MFA}"
+printf '987654\n' > "$tmp/stdin"
+STDIN=$tmp/stdin run "$tmp/responses.tsv" --mfa --regions=global
+same "--mfa: exit status" 0 "$status"
+has "--mfa: prompt" "$err" "MFA code for arn:aws:iam::123456789012:mfa/phone: "
+same "--mfa: code sent in a file" '{"SerialNumber":"arn:aws:iam::123456789012:mfa/phone","TokenCode":"987654"}' "$(cat "$tmp/input")"
+lacks "--mfa: code not in arguments" "$(cat "$tmp/log")" "987654"
+has "--mfa: get-session-token" "$(cat "$tmp/log")" "sts get-session-token --cli-input-json file://"
+same "--mfa: later calls use the session" "ASIAMFAKEY" "$(sed -n 3p "$tmp/keys")"
+
+printf 'abc\n' > "$tmp/stdin"
+STDIN=$tmp/stdin run "$tmp/responses.tsv" --mfa
+same "--mfa bad code: exit status" 1 "$status"
+has "--mfa bad code: message" "$err" "The MFA code must be digits."
+lacks "--mfa bad code: no session" "$(cat "$tmp/log")" "get-session-token"
+
+responses "iam list-mfa-devices	{\"MFADevices\":[]}"
+run "$tmp/responses.tsv" --mfa
+same "--mfa without a device: exit status" 1 "$status"
+has "--mfa without a device: message" "$err" "The current IAM user has no MFA device."
+
+echo "$passed passed, $failed failed (Bash $BASH_VERSION)"
+[[ "$failed" -eq 0 ]]

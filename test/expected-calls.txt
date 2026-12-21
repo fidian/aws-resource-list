@@ -1,0 +1,303 @@
+-	ec2 describe-regions --all-regions --region us-east-1
+-	iam list-account-aliases --region us-east-1
+-	sts get-caller-identity
+us-east-1	acm list-certificates --includes keyTypes=RSA_1024,RSA_2048,RSA_3072,RSA_4096,EC_prime256v1,EC_secp384r1,EC_secp521r1
+us-east-1	acm-pca list-certificate-authorities
+us-east-1	apigateway get-api-keys
+us-east-1	apigateway get-client-certificates
+us-east-1	apigateway get-domain-names
+us-east-1	apigateway get-rest-apis
+us-east-1	apigateway get-usage-plans
+us-east-1	apigatewayv2 get-apis
+us-east-1	application-autoscaling describe-scaling-policies --service-namespace appstream
+us-east-1	application-autoscaling describe-scaling-policies --service-namespace dynamodb
+us-east-1	application-autoscaling describe-scaling-policies --service-namespace ec2
+us-east-1	application-autoscaling describe-scaling-policies --service-namespace ecs
+us-east-1	application-autoscaling describe-scaling-policies --service-namespace elasticmapreduce
+us-east-1	apprunner list-services
+us-east-1	apprunner list-services --next-token n2
+us-east-1	appstream describe-directory-configs
+us-east-1	appstream describe-fleets
+us-east-1	appstream describe-image-builders
+us-east-1	appstream describe-images
+us-east-1	appstream describe-stacks
+us-east-1	appsync list-graphql-apis
+us-east-1	athena list-named-queries
+us-east-1	athena list-work-groups
+us-east-1	autoscaling describe-auto-scaling-groups
+us-east-1	autoscaling describe-launch-configurations
+us-east-1	backup list-backup-plans
+us-east-1	backup list-backup-vaults
+us-east-1	batch describe-compute-environments
+us-east-1	batch describe-job-queues
+us-east-1	budgets describe-budgets --account-id 123456789012
+us-east-1	clouddirectory list-directories
+us-east-1	cloudformation list-stacks
+us-east-1	cloudfront list-cloud-front-origin-access-identities
+us-east-1	cloudfront list-distributions
+us-east-1	cloudhsmv2 describe-backups
+us-east-1	cloudhsmv2 describe-clusters
+us-east-1	cloudsearch list-domain-names
+us-east-1	cloudtrail describe-trails --no-include-shadow-trails
+us-east-1	cloudwatch describe-alarms --alarm-types MetricAlarm CompositeAlarm LogAlarm
+us-east-1	cloudwatch list-dashboards
+us-east-1	codebuild list-projects
+us-east-1	codecommit list-repositories
+us-east-1	codepipeline list-pipelines
+us-east-1	cognito-identity list-identity-pools --max-results 60
+us-east-1	cognito-idp list-user-pools --max-results 60
+us-east-1	configservice describe-config-rules
+us-east-1	configservice describe-configuration-recorders
+us-east-1	datapipeline list-pipelines
+us-east-1	dax describe-clusters
+us-east-1	deploy list-applications
+us-east-1	deploy list-deployments
+us-east-1	deploy list-git-hub-account-token-names
+us-east-1	deploy list-on-premises-instances
+us-east-1	devicefarm list-projects
+us-east-1	directconnect describe-connections
+us-east-1	directconnect describe-interconnects
+us-east-1	directconnect describe-lags
+us-east-1	directconnect describe-virtual-gateways
+us-east-1	directconnect describe-virtual-interfaces
+us-east-1	discovery describe-agents
+us-east-1	discovery describe-export-tasks
+us-east-1	dms describe-certificates
+us-east-1	dms describe-endpoints
+us-east-1	dms describe-replication-instances
+us-east-1	dms describe-replication-tasks
+us-east-1	ds describe-directories
+us-east-1	ds describe-snapshots
+us-east-1	ds describe-trusts
+us-east-1	dynamodb list-backups
+us-east-1	dynamodb list-tables
+us-east-1	dynamodbstreams list-streams
+us-east-1	ec2 describe-addresses
+us-east-1	ec2 describe-bundle-tasks
+us-east-1	ec2 describe-capacity-reservations
+us-east-1	ec2 describe-client-vpn-endpoints
+us-east-1	ec2 describe-conversion-tasks
+us-east-1	ec2 describe-customer-gateways
+us-east-1	ec2 describe-dhcp-options
+us-east-1	ec2 describe-egress-only-internet-gateways
+us-east-1	ec2 describe-export-tasks
+us-east-1	ec2 describe-fleets
+us-east-1	ec2 describe-flow-logs
+us-east-1	ec2 describe-fpga-images --owners self
+us-east-1	ec2 describe-host-reservations
+us-east-1	ec2 describe-hosts
+us-east-1	ec2 describe-iam-instance-profile-associations
+us-east-1	ec2 describe-images --owners self
+us-east-1	ec2 describe-import-image-tasks
+us-east-1	ec2 describe-import-snapshot-tasks
+us-east-1	ec2 describe-instance-connect-endpoints
+us-east-1	ec2 describe-instances
+us-east-1	ec2 describe-internet-gateways
+us-east-1	ec2 describe-ipams
+us-east-1	ec2 describe-key-pairs
+us-east-1	ec2 describe-launch-templates
+us-east-1	ec2 describe-managed-prefix-lists
+us-east-1	ec2 describe-nat-gateways
+us-east-1	ec2 describe-network-acls
+us-east-1	ec2 describe-network-interfaces
+us-east-1	ec2 describe-placement-groups
+us-east-1	ec2 describe-reserved-instances
+us-east-1	ec2 describe-route-tables
+us-east-1	ec2 describe-security-groups
+us-east-1	ec2 describe-snapshots --owner-ids self
+us-east-1	ec2 describe-spot-fleet-requests
+us-east-1	ec2 describe-spot-instance-requests
+us-east-1	ec2 describe-subnets
+us-east-1	ec2 describe-transit-gateway-attachments
+us-east-1	ec2 describe-transit-gateways
+us-east-1	ec2 describe-volumes
+us-east-1	ec2 describe-vpc-endpoint-service-configurations
+us-east-1	ec2 describe-vpc-endpoints
+us-east-1	ec2 describe-vpc-peering-connections
+us-east-1	ec2 describe-vpcs
+us-east-1	ec2 describe-vpn-connections
+us-east-1	ec2 describe-vpn-gateways
+us-east-1	ecr describe-repositories
+us-east-1	ecs list-clusters
+us-east-1	ecs list-clusters
+us-east-1	ecs list-services --cluster arn:aws:ecs:us-east-1:123456789012:cluster/one
+us-east-1	ecs list-services --cluster arn:aws:ecs:us-east-1:123456789012:cluster/two
+us-east-1	ecs list-task-definitions
+us-east-1	efs describe-file-systems
+us-east-1	eks list-clusters
+us-east-1	eks list-nodegroups --cluster-name prod
+us-east-1	elasticache describe-cache-clusters
+us-east-1	elasticache describe-cache-subnet-groups
+us-east-1	elasticache describe-replication-groups
+us-east-1	elasticache describe-reserved-cache-nodes
+us-east-1	elasticache describe-serverless-caches
+us-east-1	elasticache describe-snapshots
+us-east-1	elasticbeanstalk describe-applications
+us-east-1	elasticbeanstalk describe-environments --no-include-deleted
+us-east-1	elb describe-load-balancers
+us-east-1	elbv2 describe-load-balancers
+us-east-1	elbv2 describe-target-groups
+us-east-1	emr list-clusters --active
+us-east-1	emr list-security-configurations
+us-east-1	emr-serverless list-applications
+us-east-1	events list-event-buses
+us-east-1	events list-event-buses --next-token page2
+us-east-1	events list-rules --event-bus-name audit
+us-east-1	events list-rules --event-bus-name default
+us-east-1	events list-rules --event-bus-name orders
+us-east-1	firehose list-delivery-streams
+us-east-1	firehose list-delivery-streams --exclusive-start-delivery-stream-name stream-a
+us-east-1	fsx describe-backups
+us-east-1	fsx describe-file-systems
+us-east-1	fsx describe-volumes
+us-east-1	gamelift describe-game-session-queues
+us-east-1	gamelift describe-matchmaking-configurations
+us-east-1	gamelift describe-matchmaking-rule-sets
+us-east-1	gamelift describe-vpc-peering-connections
+us-east-1	gamelift list-aliases
+us-east-1	gamelift list-builds
+us-east-1	gamelift list-fleets
+us-east-1	glacier list-vaults --account-id 123456789012
+us-east-1	globalaccelerator list-accelerators --region us-west-2
+us-east-1	glue get-classifiers
+us-east-1	glue get-connections
+us-east-1	glue get-crawlers
+us-east-1	glue get-databases
+us-east-1	glue get-dev-endpoints
+us-east-1	glue get-jobs
+us-east-1	glue get-triggers
+us-east-1	greengrass list-core-definitions
+us-east-1	greengrass list-device-definitions
+us-east-1	greengrass list-function-definitions
+us-east-1	greengrass list-groups
+us-east-1	greengrass list-logger-definitions
+us-east-1	greengrass list-subscription-definitions
+us-east-1	iam list-groups
+us-east-1	iam list-instance-profiles
+us-east-1	iam list-open-id-connect-providers
+us-east-1	iam list-policies --scope Local
+us-east-1	iam list-roles
+us-east-1	iam list-saml-providers
+us-east-1	iam list-server-certificates
+us-east-1	iam list-users
+us-east-1	iot list-ca-certificates
+us-east-1	iot list-certificates
+us-east-1	iot list-outgoing-certificates
+us-east-1	iot list-policies
+us-east-1	iot list-thing-types
+us-east-1	iot list-things
+us-east-1	iot list-topic-rules
+us-east-1	kafka list-clusters-v2
+us-east-1	kinesis list-streams
+us-east-1	kinesisanalyticsv2 list-applications
+us-east-1	kms list-aliases
+us-east-1	kms list-keys
+us-east-1	lambda list-functions
+us-east-1	lexv2-models list-bots
+us-east-1	lexv2-models list-bots --next-token n2
+us-east-1	lightsail get-active-names
+us-east-1	lightsail get-buckets
+us-east-1	lightsail get-buckets --page-token t2
+us-east-1	lightsail get-container-services
+us-east-1	lightsail get-disks
+us-east-1	lightsail get-distributions
+us-east-1	lightsail get-domains
+us-east-1	lightsail get-instances
+us-east-1	lightsail get-key-pairs
+us-east-1	lightsail get-load-balancers
+us-east-1	lightsail get-operations
+us-east-1	lightsail get-relational-databases
+us-east-1	lightsail get-static-ips
+us-east-1	logs describe-destinations
+us-east-1	logs describe-export-tasks
+us-east-1	logs describe-log-groups
+us-east-1	logs describe-metric-filters
+us-east-1	logs describe-resource-policies
+us-east-1	machinelearning describe-batch-predictions
+us-east-1	machinelearning describe-data-sources
+us-east-1	machinelearning describe-evaluations
+us-east-1	machinelearning describe-ml-models
+us-east-1	memorydb describe-clusters
+us-east-1	mgh list-migration-tasks
+us-east-1	mgh list-progress-update-streams
+us-east-1	mq list-brokers
+us-east-1	mturk list-hits
+us-east-1	mturk list-qualification-requests
+us-east-1	mwaa list-environments
+us-east-1	network-firewall list-firewalls
+us-east-1	opensearch list-domain-names
+us-east-1	opensearchserverless list-collections
+us-east-1	opensearchserverless list-collections --next-token n2
+us-east-1	pinpoint get-apps
+us-east-1	rds describe-db-cluster-parameter-groups
+us-east-1	rds describe-db-cluster-snapshots
+us-east-1	rds describe-db-clusters
+us-east-1	rds describe-db-instances
+us-east-1	rds describe-db-proxies
+us-east-1	rds describe-db-snapshots
+us-east-1	rds describe-db-subnet-groups
+us-east-1	rds describe-reserved-db-instances
+us-east-1	redshift describe-cluster-parameter-groups
+us-east-1	redshift describe-cluster-snapshots
+us-east-1	redshift describe-cluster-subnet-groups
+us-east-1	redshift describe-clusters
+us-east-1	redshift describe-hsm-client-certificates
+us-east-1	redshift describe-hsm-configurations
+us-east-1	redshift describe-reserved-nodes
+us-east-1	redshift describe-snapshot-copy-grants
+us-east-1	redshift-serverless list-namespaces
+us-east-1	redshift-serverless list-workgroups
+us-east-1	rekognition list-collections
+us-east-1	route53 list-health-checks
+us-east-1	route53 list-hosted-zones
+us-east-1	route53 list-query-logging-configs
+us-east-1	route53 list-reusable-delegation-sets
+us-east-1	route53 list-traffic-policies
+us-east-1	route53 list-traffic-policy-instances
+us-east-1	route53domains list-domains
+us-east-1	route53domains list-operations
+us-east-1	route53resolver list-resolver-endpoints
+us-east-1	s3api list-buckets
+us-east-1	sagemaker list-domains
+us-east-1	sagemaker list-endpoints
+us-east-1	sagemaker list-notebook-instances
+us-east-1	scheduler list-schedules
+us-east-1	secretsmanager list-secrets
+us-east-1	servicecatalog list-accepted-portfolio-shares
+us-east-1	servicecatalog list-portfolios
+us-east-1	ses describe-active-receipt-rule-set
+us-east-1	ses list-configuration-sets
+us-east-1	ses list-identities
+us-east-1	ses list-receipt-filters
+us-east-1	ses list-receipt-rule-sets
+us-east-1	shield list-protections
+us-east-1	snowball describe-addresses
+us-east-1	snowball list-clusters
+us-east-1	snowball list-jobs
+us-east-1	sns list-subscriptions
+us-east-1	sns list-topics
+us-east-1	sqs list-queues
+us-east-1	ssm describe-activations
+us-east-1	ssm describe-instance-information
+us-east-1	ssm describe-maintenance-windows
+us-east-1	ssm describe-patch-groups
+us-east-1	ssm list-associations
+us-east-1	ssm list-commands
+us-east-1	ssm list-resource-data-sync
+us-east-1	stepfunctions list-activities
+us-east-1	stepfunctions list-state-machines
+us-east-1	storagegateway describe-tape-archives
+us-east-1	storagegateway list-file-shares
+us-east-1	storagegateway list-gateways
+us-east-1	storagegateway list-tapes
+us-east-1	storagegateway list-volumes
+us-east-1	swf list-domains --registration-status REGISTERED
+us-east-1	transfer list-servers
+us-east-1	wafv2 list-rule-groups --scope CLOUDFRONT
+us-east-1	wafv2 list-rule-groups --scope REGIONAL
+us-east-1	wafv2 list-web-acls --scope CLOUDFRONT
+us-east-1	wafv2 list-web-acls --scope CLOUDFRONT --next-marker m2
+us-east-1	wafv2 list-web-acls --scope REGIONAL
+us-east-1	workspaces describe-workspace-bundles
+us-east-1	workspaces describe-workspace-directories
+us-east-1	workspaces describe-workspaces
