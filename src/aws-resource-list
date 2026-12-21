@@ -83,15 +83,6 @@ aws-resource-list() {
             export PARALLEL_JOBS
         fi
 
-        # The parallel library tests for "wait -n" (Bash 4.3) by running it,
-        # which strict mode reports as an error on older versions.
-        # shellcheck disable=SC2034
-        if [[ "${BASH_VERSINFO[0]}" -gt 4 || ( "${BASH_VERSINFO[0]}" -eq 4 && "${BASH_VERSINFO[1]}" -ge 3 ) ]]; then
-            PARALLEL_WAIT_METHOD="wait"
-        else
-            PARALLEL_WAIT_METHOD="sleep"
-        fi
-
         # Use JSON no matter what the AWS CLI configuration says, and never
         # start a pager or prompt for input.
         AWS_DEFAULT_OUTPUT=json

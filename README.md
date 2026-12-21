@@ -90,10 +90,21 @@ Examples:
 Resources go to stdout and messages go to stderr. The exit status is 1 when an AWS call failed for a reason other than access being denied or the service not being available, so the list is incomplete.
 
 
+Upgrading from 1.x
+------------------
+
+Version 2.0.0 lists many more resources and fixes regions, errors and credentials. Some output and the exit status changed, so check scripts that read it:
+
+* S3 buckets are real ARNs: `arn:aws:s3:::BUCKET` instead of a `fake_arn:...:bucket:BUCKET` line.
+* Network ACLs and network interfaces get a type, like the other EC2 lines: `fake_arn:aws:ec2:REGION:ACCOUNT:networkAcl:acl-...` and `...:networkInterface:eni-...` instead of only the ID.
+* Errors exit with status 1: bad options, credentials or regions, and any AWS call that failed for a reason other than access being denied or the service not being available (the list is then incomplete). Access denied is a warning on stderr and does not change the exit status.
+* Retired services (CodeStar, Mobile Hub, OpsWorks, Elastic Transcoder, CloudHSM Classic, EC2-Classic, Inspector Classic, Lex V1, WAF Classic and others) are no longer scanned.
+
+
 Building
 --------
 
-Edit `src/aws-resource-list`, not the `aws-resource-list` file in the root folder. That file is built from the source with [BPM](https://github.com/bpm-rocks/bpm) 2.1.0 or newer, which builds in the libraries listed in `bpm.ini`. Commit both files.
+Edit `src/aws-resource-list`, not the `aws-resource-list` file in the root folder. That file is built from the source with [BPM](https://github.com/bpm-rocks/bpm) 2.1.1 or newer, which builds in the libraries listed in `bpm.ini`. Commit both files.
 
     $ bpm install
     $ bpm run build

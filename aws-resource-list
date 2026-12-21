@@ -28,9 +28,9 @@
 #     source: https://github.com/bpm-rocks/string/archive/refs/tags/2.0.0.tar.gz
 #     sha256: 550bdba3709f3719aa8c42f9bb28c858759a6198a4b64336e488a7b844281b39
 #
-#   parallel 2.0.0
-#     source: https://github.com/bpm-rocks/parallel/archive/refs/tags/2.0.0.tar.gz
-#     sha256: 81b7236c3f769fd8dd4524fa10f8ed1d78aa6e23dcc0274472efe387c093b45e
+#   parallel 2.0.1
+#     source: https://github.com/bpm-rocks/parallel/archive/refs/tags/2.0.1.tar.gz
+#     sha256: e0137a12e45635583a4e702bfd8b783abaca1bff35c98cbdce0260affb4330b1
 
 #/ AWS Resource List
 #/
@@ -4203,7 +4203,7 @@ string::trimStrings() {
 
 # --- bpm bundle: end of bundled libraries ---
 
-# --- bpm bundle: parallel 2.0.0, libparallel ---
+# --- bpm bundle: parallel 2.0.1, libparallel ---
 #!/usr/bin/env bash
 #
 # Run jobs in parallel. Needs assign; bpm loads it first (see bpm.ini).
@@ -4229,8 +4229,11 @@ PARALLEL_JOB_STATUS_LIST=()
 # Do not modify this variable yourself.
 PARALLEL_OLD_INT_TRAP=
 
-# The method to use when waiting for jobs to finish. `wait -n` is faster but
-# only introduced in Bash 4.3.
+# The method to use when waiting for jobs to finish: `wait` uses `wait -n`,
+# which is faster but only exists in Bash 4.3 and newer, and `sleep` checks
+# the jobs once a second. Leave blank to pick from the version of Bash the
+# first time `parallel::wait` runs. Set it yourself after loading the
+# library to choose one.
 PARALLEL_WAIT_METHOD=
 
 # Checks that all of the backgrounded jobs are still running. If they are
@@ -4382,11 +4385,13 @@ parallel::maxJobs() {
     local maxJobs
 
     # Detect number of processors. "grep -c" fails when nothing matches,
-    # which must not stop a script that uses "set -e".
+    # which must not stop a script that uses "set -e". The "|| :" goes
+    # inside "$(...)": Bash 3.2 runs an ERR trap for a failure inside it
+    # even when the assignment itself is guarded.
     if [[ -f /proc/cpuinfo ]]; then
-        maxJobs=$(grep -c "^processor"$'\t': /proc/cpuinfo) || :
+        maxJobs=$(grep -c "^processor"$'\t': /proc/cpuinfo || :)
     else
-        maxJobs=$(sysctl -n hw.ncpu 2> /dev/null) || :
+        maxJobs=$(sysctl -n hw.ncpu 2> /dev/null || :)
     fi
 
     # Run at least one job at a time. Only trust a whole number.
@@ -4459,7 +4464,7 @@ parallel::resetStatusCodes() {
 parallel::run() {
     local job
 
-    if [[ -z "$PARALLEL_OLD_INT_TRAP" ]]; then
+    if [[ -z "${PARALLEL_OLD_INT_TRAP-}" ]]; then
         # "trap -p" writes "trap -- 'ACTION' SIGINT", or nothing when there
         # is no trap. ACTION is in single quotes and each single quote in it
         # is written as '\''. Turn that back into the original action.
@@ -4478,7 +4483,7 @@ parallel::run() {
 
     # Only use whole numbers. Anything else would be evaluated as arithmetic,
     # which can run code. The base prefix allows leading zeros.
-    case "$PARALLEL_JOBS" in
+    case "${PARALLEL_JOBS-}" in
         "" | *[!0-9]*)
             PARALLEL_JOBS=0
             ;;
@@ -4521,12 +4526,13 @@ parallel::run() {
 #
 # Returns nothing.
 parallel::wait() {
-    local code newCount oldCount
+    local newCount oldCount
 
-    if [[ -z "$PARALLEL_WAIT_METHOD" ]]; then
-        code=$(fun() { return 0; }; set +eE; fun & wait -n $! &> /dev/null; echo $?)
-
-        if [[ "$code" -eq 0 ]]; then
+    # "wait -n" exists in Bash 4.3 and newer. Check the version instead of
+    # trying it: on older versions the failed command would run the
+    # caller's ERR trap, even inside a subshell with errors hidden.
+    if [[ -z "${PARALLEL_WAIT_METHOD-}" ]]; then
+        if [[ "${BASH_VERSINFO[0]}" -gt 4 ]] || [[ "${BASH_VERSINFO[0]}" -eq 4 && "${BASH_VERSINFO[1]}" -ge 3 ]]; then
             PARALLEL_WAIT_METHOD="wait"
         else
             PARALLEL_WAIT_METHOD="sleep"
@@ -4594,15 +4600,6 @@ aws-resource-list() {
 
             PARALLEL_JOBS=$((10#$parallel))
             export PARALLEL_JOBS
-        fi
-
-        # The parallel library tests for "wait -n" (Bash 4.3) by running it,
-        # which strict mode reports as an error on older versions.
-        # shellcheck disable=SC2034
-        if [[ "${BASH_VERSINFO[0]}" -gt 4 || ( "${BASH_VERSINFO[0]}" -eq 4 && "${BASH_VERSINFO[1]}" -ge 3 ) ]]; then
-            PARALLEL_WAIT_METHOD="wait"
-        else
-            PARALLEL_WAIT_METHOD="sleep"
         fi
 
         # Use JSON no matter what the AWS CLI configuration says, and never
