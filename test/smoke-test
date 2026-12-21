@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Checks that the built aws-resource-list file runs on its own. Run it where
+# bpm is not installed. It makes no AWS calls and needs no credentials.
+
+set -eu
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+fail() {
+    echo "FAIL: $*" >&2
+    exit 1
+}
+
+if command -v bpm > /dev/null; then
+    fail "bpm is installed; this test must run without it"
+fi
+
+echo "aws-resource-list --help"
+out=$(./aws-resource-list --help 2>&1) || fail "--help exited with $?: $out"
+[[ "$out" == "AWS Resource List"* ]] || fail "--help: unexpected output: $out"
+[[ "$out" == *"--parallel=NUM"* ]] || fail "--help: options missing: $out"
+
+# --role needs --account. This is checked before anything calls AWS. Strict
+# mode then reports the error with a stack trace, after the message.
+echo "aws-resource-list --role=x"
+status=0
+out=$(./aws-resource-list --role=x 2>&1) || status=$?
+[[ "$status" == 1 ]] || fail "--role without --account exited with $status: $out"
+[[ "$out" == "Must use --role with --account."$'\n'* ]] || fail "--role: unexpected output: $out"
+
+echo "OK"

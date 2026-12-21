@@ -1,0 +1,49 @@
+name: Test
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install bpm
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bin/bpm" https://raw.githubusercontent.com/bpm-rocks/bpm/2.1.0/bpm
+          chmod 755 "$RUNNER_TEMP/bin/bpm"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Install dependencies
+        run: |
+          bpm version
+          bpm install
+
+      # aws-resource-list is built from src/aws-resource-list with
+      # `bpm run build`. It must match the committed file.
+      - name: Check the bundled file
+        run: bpm bundle --check -o aws-resource-list src/aws-resource-list
+
+      - name: ShellCheck
+        run: |
+          shellcheck --version
+          shellcheck src/aws-resource-list test/smoke-test
+
+      # The built file must run without bpm, so it is left out of PATH. The
+      # smoke test makes no AWS calls.
+      - name: Smoke test
+        run: env PATH=/usr/bin:/bin test/smoke-test
+
+      - name: Smoke test on Bash 3.2
+        run: docker run --rm -v "$PWD:$PWD" -w "$PWD" bash:3.2 test/smoke-test
+
+      - name: Smoke test on Bash 5.3
+        run: docker run --rm -v "$PWD:$PWD" -w "$PWD" bash:5.3 test/smoke-test

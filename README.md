@@ -30,11 +30,10 @@ The list goes on and on and on. It also takes a very long time because it makes 
 Installation
 ------------
 
-Well, you can just download the `aws-resource-list` and `bpm.ini` files if you like, but I prefer using `git` to clone the repository. Pick your favorite.
+The `aws-resource-list` file has its libraries built in, so you can download just that file, or clone the repository. Pick your favorite.
 
-After that, you must use [BPM](https://github.com/bpm-rocks/bpm) to install dependency libraries.
-
-    $ bpm install
+    $ curl -fsSLO https://raw.githubusercontent.com/fidian/aws-resource-list/master/aws-resource-list
+    $ chmod 755 aws-resource-list
 
 After that, all you need is Bash installed on your system and you can run it.
 
@@ -51,6 +50,17 @@ Usage
 * `--regions=REGION,REGION,...` - Comma separated list of regions to scan. In addition to the typical ones, there's a special `global` region that is used for IAM and S3.
 
 About the option processing: You must use an `=` to separate an option. Only `--parallel=10` is valid. Using a space, such as with `--parallel 10`, is not going to work.
+
+
+Building
+--------
+
+Edit `src/aws-resource-list`, not the `aws-resource-list` file in the root folder. That file is built from the source with [BPM](https://github.com/bpm-rocks/bpm) 2.1.0 or newer, which builds in the libraries listed in `bpm.ini`. Commit both files.
+
+    $ bpm install
+    $ bpm run build
+
+CI checks that the built file is up to date (`bpm run check`), runs ShellCheck and runs `test/smoke-test`, which starts the built file without bpm and without calling AWS.
 
 
 License
