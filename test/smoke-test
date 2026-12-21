@@ -19,12 +19,11 @@ out=$(./aws-resource-list --help 2>&1) || fail "--help exited with $?: $out"
 [[ "$out" == "AWS Resource List"* ]] || fail "--help: unexpected output: $out"
 [[ "$out" == *"--parallel=NUM"* ]] || fail "--help: options missing: $out"
 
-# --role needs --account. This is checked before anything calls AWS. Strict
-# mode then reports the error with a stack trace, after the message.
+# --role needs --account. This is checked before anything calls AWS.
 echo "aws-resource-list --role=x"
 status=0
 out=$(./aws-resource-list --role=x 2>&1) || status=$?
 [[ "$status" == 1 ]] || fail "--role without --account exited with $status: $out"
-[[ "$out" == "Must use --role with --account."$'\n'* ]] || fail "--role: unexpected output: $out"
+[[ "$out" == "Must use --role with --account." ]] || fail "--role: unexpected output: $out"
 
 echo "OK"

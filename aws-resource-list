@@ -40,13 +40,16 @@
 #/ Options:
 #/
 #/ --account=NUM   Specifies an account number. Must be the account number,
-#/                 not the account alias.
+#/                 not the account alias. Without --role, the current
+#/                 credentials must belong to this account.
 #/ --help          Show this message
 #/ --mfa           Enable MFA when using your AWS keys.
 #/ --parallel=NUM  Set the number of parallel AWS calls to perform.
 #/ --regions=REGION1,REGION2,...
-#/                 Specify the list of regions to scan. The default is to
-#/                 scan all regions.
+#/                 Specify the list of regions to scan. "global" is IAM,
+#/                 S3, CloudFront, Route 53 and other global services. The
+#/                 default is "global" and every region enabled in the
+#/                 account.
 #/ --role=ROLE     Assumes a role in an account. Must be used with --account.
 #/
 #/ Examples:
@@ -4555,6 +4558,7 @@ aws-resource-list() {
 
     (
         strict::mode
+        awsResourceList::checkOptions "$@"
         arg::getOption accountId --account "$@"
         arg::getOption help --help "$@"
         arg::getOption mfa --mfa "$@"
@@ -4568,84 +4572,135 @@ aws-resource-list() {
             return
         fi
 
+        if [[ -n "$role" && -z "$accountId" ]]; then
+            echo "Must use --role with --account." >&2
+
+            exit 1
+        fi
+
+        if [[ -n "$accountId" && "$accountId" == *[!0-9]* ]]; then
+            echo "--account must be an account number: $accountId" >&2
+
+            exit 1
+        fi
+
+        # Anything else is evaluated as arithmetic, which can run code.
+        if [[ -n "$parallel" ]]; then
+            if [[ "$parallel" == *[!0-9]* || "$((10#$parallel))" -lt 1 ]]; then
+                echo "--parallel must be a number, 1 or more: $parallel" >&2
+
+                exit 1
+            fi
+
+            PARALLEL_JOBS=$((10#$parallel))
+            export PARALLEL_JOBS
+        fi
+
+        # The parallel library tests for "wait -n" (Bash 4.3) by running it,
+        # which strict mode reports as an error on older versions.
+        # shellcheck disable=SC2034
+        if [[ "${BASH_VERSINFO[0]}" -gt 4 || ( "${BASH_VERSINFO[0]}" -eq 4 && "${BASH_VERSINFO[1]}" -ge 3 ) ]]; then
+            PARALLEL_WAIT_METHOD="wait"
+        else
+            PARALLEL_WAIT_METHOD="sleep"
+        fi
+
+        # Use JSON no matter what the AWS CLI configuration says, and never
+        # start a pager or prompt for input.
+        AWS_DEFAULT_OUTPUT=json
+        AWS_PAGER=
+        AWS_CLI_AUTO_PROMPT=off
+        export AWS_DEFAULT_OUTPUT AWS_PAGER AWS_CLI_AUTO_PROMPT
+
         if [[ -n "$mfa" ]]; then
-            awsResourceList::activateMfa
+            awsResourceList::activateMfa || exit 1
         fi
 
         if [[ -n "$role" ]]; then
-            if [[ -z "$accountId" ]]; then
-                echo "Must use --role with --account." >&2
-
-                return 1
-            fi
-
-            awsResourceList::assumeRole "$accountId" "$role"
+            awsResourceList::assumeRole "$accountId" "$role" || exit 1
         fi
+
+        awsResourceList::getAccountId "$accountId" || exit 1
 
         if [[ -n "$regions" ]]; then
             string::split regions "$regions" ","
         else
-            # Region names have no spaces or wildcards. mapfile is not in
-            # Bash 3.2.
-            # shellcheck disable=SC2207
-            regions=( global $(awsResourceList::awsJq '.Regions[].RegionName' --region us-east-1 ec2 describe-regions | sort) )
+            regions=()
         fi
 
-        if [[ -n "$parallel" && "$parallel" -gt 0 ]]; then
-            PARALLEL_JOBS=$parallel
-            export PARALLEL_JOBS
-        fi
-
-        awsResourceList::showAccountInformation "$accountId" "${regions[*]}"
+        awsResourceList::getRegions regions ${regions[@]+"${regions[@]}"} || exit 1
+        awsResourceList::showAccountInformation "${regions[*]}"
 
         for region in "${regions[@]}"; do
             if [[ "$region" == "global" ]]; then
-                awsResourceList::scanGlobal "$accountId"
+                awsResourceList::scanGlobal
             else
-                awsResourceList::scanRegion "$accountId" "$region"
+                awsResourceList::scanRegion "$region"
             fi
         done
 
-        parallel::finish
+        local failures=0
+        parallel::finish || failures=$?
+
+        if [[ "$failures" -gt 0 ]]; then
+            echo "aws-resource-list: $failures AWS calls failed; the list is incomplete." >&2
+
+            exit 1
+        fi
     )
 }
 
 
-# Gets a session token that's backed by MFA. Assumes the MFA device is named
-# after the user, which is how it generates the MFA ARN.
+# Gets a session token that's backed by MFA. Uses the first MFA device of the
+# current IAM user.
 #
 # Examples
 #
 #   awsResourceList::activateMfa
 #
 # Returns 0 on success and updates environment variables so subsequent calls
-# use this session. Returns 1 on a random error. Returns 2 when the MFA code
-# is empty. Returns 3 when access was denied.
+# use this session. Returns 1 on an error, after writing a message.
 awsResourceList::activateMfa() {
-    local accountId json mfaArn mfaCode username
+    local input json mfaArn mfaCode
 
-    accountId=$(awsResourceList::awsJq '.Account' sts get-caller-identity)
-    username=$(awsResourceList::awsJq '.User.UserName' iam get-user)
-    mfaArn="arn:aws:iam::$accountId:mfa/$username"
-    read -r -p "MFA code for $username: " mfaCode
+    if ! mfaArn=$(awsResourceList::awsJq '.MFADevices[0].SerialNumber // ""' iam list-mfa-devices); then
+        echo "Unable to find the MFA device of the current IAM user." >&2
+
+        return 1
+    fi
+
+    # The ARN goes into JSON below. Make sure it can not break out of the
+    # string.
+    if [[ "$mfaArn" != arn:* || "$mfaArn" == *[!a-zA-Z0-9+=/:,.@_-]* ]]; then
+        echo "The current IAM user has no MFA device." >&2
+
+        return 1
+    fi
+
+    printf "MFA code for %s: " "$mfaArn" >&2
+    read -r mfaCode || :
 
     if [[ -z "$mfaCode" ]]; then
         echo "Aborting" >&2
 
-        return 2
+        return 1
     fi
 
-    json=$(aws sts get-session-token --serial-number="$mfaArn" --token-code="$mfaCode" 2>&1 || :)
+    if [[ "$mfaCode" == *[!0-9]* ]]; then
+        echo "The MFA code must be digits." >&2
 
-    if [[ "$json" == *AccessDenied*GetSessionToken* ]]; then
-        echo "Error: Access Denied" >&2
-        echo "$json"
-
-        return 2
+        return 1
     fi
-    
+
+    # Pass the code in a file that only this user can read, so it is not
+    # shown in the process list.
+    input=$(mktemp)
+    echo "{\"SerialNumber\":\"$mfaArn\",\"TokenCode\":\"$mfaCode\"}" > "$input"
+    json=$(aws sts get-session-token --cli-input-json "file://$input" 2>&1 || :)
+    rm -f "$input"
+
     if ! awsResourceList::isCredentialsJson "$json"; then
-        echo "Error detected:" >&2
+        echo "Unable to get a session token with MFA:" >&2
         echo "$json" >&2
 
         return 1
@@ -4655,20 +4710,20 @@ awsResourceList::activateMfa() {
 }
 
 
-# Calls AWS and formats the results as an ARN if they are not already
-# formatted that way.
+# Writes a line for each ARN. Lines that are not ARNs are turned into fake
+# ARNs with the region and account ID.
 #
-# $1    - AWS subsystem.
+# $1 - AWS service.
 #
 # Returns nothing.
 awsResourceList::arn() {
-    local subsystem
+    local line service
 
-    subsystem=$1
+    service=$1
 
     while IFS= read -r line; do
         if [[ "$line" != arn:* ]]; then
-            echo "fake_arn:aws:$subsystem:${AWS_DEFAULT_REGION-}:$AWS_RESOURCE_LIST_ACCOUNT_ID:$line"
+            echo "fake_arn:aws:$service:${AWS_RESOURCE_LIST_REGION-}:$AWS_RESOURCE_LIST_ACCOUNT_ID:$line"
         else
             echo "$line"
         fi
@@ -4682,23 +4737,16 @@ awsResourceList::arn() {
 # $2 - Role name to assume.
 #
 # Returns 0 on success and sets credentials in the environment for the new
-# session. Returns 1 on a generic error. Returns 2 when access was denied.
+# session. Returns 1 on an error, after writing a message.
 awsResourceList::assumeRole() {
-    local arn
+    local arn json
 
     arn="arn:aws:iam::$1:role/$2"
     json=$(aws sts assume-role --role-arn "$arn" --role-session-name "aws-resource-list" 2>&1 || :)
 
-    if [[ "$json" == *AccessDenied*AssumeRole* ]]; then
-        echo "Error: Access Denied" >&2
-        echo "$json"
-
-        return 2
-    fi
-
     if ! awsResourceList::isCredentialsJson "$json"; then
-        echo "Error:" >&2
-        echo "$json"
+        echo "Unable to assume $arn:" >&2
+        echo "$json" >&2
 
         return 1
     fi
@@ -4707,152 +4755,138 @@ awsResourceList::assumeRole() {
 }
 
 
-# Calls AWS. Ignores specific errors.
+# Calls AWS and writes the JSON response. Errors for services or features
+# that are not available are skipped. Access denied errors are skipped with
+# a warning.
 #
 # $@ - AWS call parameters
 #
-# Returns 0 on success or on suppressed error. Returns anything else when
-# there is a non-suppressed error.
-awsResourceList::awsAndIgnoreSomeErrors() {
-    local statusCode stderr stdout
+# Returns 0 on success or on a skipped error. Returns 1 on any other error,
+# after writing a message.
+awsResourceList::awsCall() {
+    local message stderr stdout where
 
     stdout=$(mktemp)
     stderr=$(mktemp)
-    strict::run statusCode aws "$@" > "$stdout" 2> "$stderr"
-    stdout=$(cat "$stdout"; rm "$stdout");
-    stderr=$(cat "$stderr"; rm "$stderr");
 
-    if [[ "$statusCode" -eq 0 ]]; then
-        echo "$stdout"
+    if aws "$@" < /dev/null > "$stdout" 2> "$stderr"; then
+        cat "$stdout"
+        rm -f "$stdout" "$stderr"
 
         return 0
     fi
 
-    if [[ "$stderr" == *AccessDeniedException* ]]; then
-        # An error occurred (AccessDeniedException) when calling the
-        # GetClassifiers operation:
-        #
-        # An error occurred (AccessDeniedException) when calling the
-        # GetConnections operation: 
-        #
-        # An error occurred (AccessDeniedException) when calling the
-        # GetCrawlers operation: 
-        #
-        # An error occurred (AccessDeniedException) when calling the
-        # GetDatabases operation: 
-        #
-        # An error occurred (AccessDeniedException) when calling the
-        # GetDevEndpoints operation: 
-        #
-        # An error occurred (AccessDeniedException) when calling the
-        # ListProjects operation: 
-        #
-        # ... and so on
-        :
-    elif [[ "$stderr" == *AuthFailure* ]]; then
-        # An error occurred (AuthFailure) when calling the
-        # DescribeElasticGpus operation: This request has been
-        # administratively disabled.
-        #
-        # An error occurred (AuthFailure) when calling the
-        # DescribeMovingAddresses operation: This request has been
-        # administratively disabled.
-        :
-    elif [[ "$stderr" == *ClientException*DescribeJobQueues* ]]; then
-        # An error occurred (ClientException) when calling the
-        # DescribeJobQueues operation: Error executing request, Exception :
-        # This user account is not authorized: ...
-        :
-    elif [[ "$stderr" == *CloudHsmServiceException* ]]; then
-        # An error occurred (CloudHsmServiceException) when calling the
-        # ListHapgs operation: This service is unavailable.  Please see
-        # https://aws.amazon.com/cloudhsm/faqs-classic/
-        #
-        # An error occurred (CloudHsmServiceException) when calling the
-        # ListHsms operation: This service is unavailable.  Please see
-        # https://aws.amazon.com/cloudhsm/faqs-classic/
-        #
-        # An error occurred (CloudHsmServiceException) when calling the
-        # ListLunaClients operation: This service is unavailable.
-        # Please see https://aws.amazon.com/cloudhsm/faqs-classic/
-        :
-    elif [[ "$stderr" == *DirectConnectClientException*DescribeInterconnects* ]]; then
-        # An error occurred (DirectConnectClientException) when calling the
-        # DescribeInterconnects operation: Account ... is not an authorized
-        # Direct Connect partner.
-        :
-    elif [[ "$stderr" == *InvalidAction*DescribeFpgaImages* ]]; then
-        # An error occurred (InvalidAction) when calling the DescribeFpgaImages
-        # operation: The action DescribeFpgaImages is not valid for this web
-        # service.
-        :
-    elif [[ "$stderr" == *InvalidGatewayRequestException* ]]; then
-        # An error occurred (InvalidGatewayRequestException) when calling the
-        # DescribeTapeArchives operation: The specified request contains
-        # invalid parameters.
-        #
-        # An error occurred (InvalidGatewayRequestException) when calling the
-        # ListTapes operation: Attempting to list tapes in non-VTL region:
-        :
-    elif [[ "$stderr" == *InvalidInputException*GetDomains* ]]; then
-        # An error occurred (InvalidInputException) when calling the GetDomains
-        # operation: Domain-related APIs are only available in the us-east-1
-        # Region. Please set your Region configuration to us-east-1 to create,
-        # view, or edit these resources.
-        :
-    elif [[ "$stderr" == *InvalidParameterValue*DescribeCacheSecurityGroups* ]]; then
-        # An error occurred (InvalidParameterValue) when calling the
-        # DescribeCacheSecurityGroups operation: Use of cache security groups
-        # is not permitted in this API version for your account.
-        :
-    elif [[ "$stderr" == *InvalidParameterValue*DescribeClusters* ]]; then
-        # An error occurred (InvalidParameterValueException) when calling the
-        # DescribeClusters operation: Access Denied to API Version: DAX_V3
-        :
-    elif [[ "$stderr" == *InvalidParameterValue*DescribeClusterSecurityGroups* ]]; then
-        # An error occurred (InvalidParameterValue) when calling the
-        # DescribeClusterSecurityGroups operation: VPC-by-Default customers
-        # cannot use cluster security groups
-        :
-    elif [[ "$stderr" == *ResourceNotFoundException*ListProtections* ]]; then
-        # An error occurred (ResourceNotFoundException) when calling the
-        # ListProtections operation: The subscription does not exist.
-        :
-    elif [[ "$stderr" == *UnsupportedOperation* ]]; then
-        # An error occurred (InvalidAction) when calling the
-        # DescribeFpgaImages operation: The action DescribeFpgaImages is
-        # not valid for this web service.
-        #
-        # An error occurred (UnsupportedOperation) when calling the
-        # DescribeConversionTasks operation: The functionality you requested is
-        # not available in this region.
-        #
-        # An error occurred (UnsupportedOperation) when calling the
-        # DescribeMovingAddresses operation: The functionality you
-        # requested is not available in this region.
-        #
-        # An error occurred (UnsupportedOperation) when calling the
-        # DescribeScheduledInstances operation: The functionality you requested
-        # is not available in this region.
-        :
-    elif [[ "$stderr" == *UnsupportedRegionException* ]]; then
-        # An error occurred (UnsupportedRegionException) when calling the
-        # DescribeMatchmakingConfigurations operation: This region is not
-        # supported.
-        #
-        # An error occurred (UnsupportedRegionException) when calling the
-        # DescribeMatchmakingRuleSets operation: This region is not supported.
-        :
-    else
-        # All other errors
-        echo "FAIL STDOUT" >&2
-        echo "$stdout" >&2
-        echo "FAIL STDERR" >&2
-        echo "$stderr" >&2
-        echo "FAIL ARGS: $*" >&2
+    message=$(cat "$stderr")
+    rm -f "$stdout" "$stderr"
+    where="${AWS_RESOURCE_LIST_REGION:-global}: $(awsResourceList::commandText "$@")"
 
-        echo "$stdout"
-    fi
+    case "$message" in
+        *"Could not connect to the endpoint URL"*)
+            # The service is not in this region.
+            # Could not connect to the endpoint URL:
+            # "https://appstream2.eu-north-1.amazonaws.com/"
+            return 0
+            ;;
+
+        *AuthFailure*"administratively disabled"*)
+            # An error occurred (AuthFailure) when calling the
+            # DescribeElasticGpus operation: This request has been
+            # administratively disabled.
+            return 0
+            ;;
+
+        *ClientException*DescribeJobQueues*"not authorized"*)
+            # An error occurred (ClientException) when calling the
+            # DescribeJobQueues operation: Error executing request,
+            # Exception : This user account is not authorized: ...
+            return 0
+            ;;
+
+        *DirectConnectClientException*DescribeInterconnects*)
+            # An error occurred (DirectConnectClientException) when calling
+            # the DescribeInterconnects operation: Account ... is not an
+            # authorized Direct Connect partner.
+            return 0
+            ;;
+
+        *InvalidAction*)
+            # An error occurred (InvalidAction) when calling the
+            # DescribeFpgaImages operation: The action DescribeFpgaImages is
+            # not valid for this web service.
+            return 0
+            ;;
+
+        *InvalidGatewayRequestException*)
+            # An error occurred (InvalidGatewayRequestException) when calling
+            # the ListTapes operation: Attempting to list tapes in non-VTL
+            # region:
+            return 0
+            ;;
+
+        *InvalidInputException*GetDomains*)
+            # An error occurred (InvalidInputException) when calling the
+            # GetDomains operation: Domain-related APIs are only available in
+            # the us-east-1 Region.
+            return 0
+            ;;
+
+        *InvalidParameterValue*DescribeClusters*DAX*)
+            # An error occurred (InvalidParameterValueException) when calling
+            # the DescribeClusters operation: Access Denied to API Version:
+            # DAX_V3
+            return 0
+            ;;
+
+        *OptInRequired* | *SubscriptionRequiredException*)
+            # The account has not signed up for the service.
+            return 0
+            ;;
+
+        *ResourceNotFoundException*ListProtections*)
+            # An error occurred (ResourceNotFoundException) when calling the
+            # ListProtections operation: The subscription does not exist.
+            return 0
+            ;;
+
+        *UnsupportedOperation* | *UnsupportedRegionException* | *"not supported in this region"* | *"not available in this region"*)
+            # An error occurred (UnsupportedOperation) when calling the
+            # DescribeConversionTasks operation: The functionality you
+            # requested is not available in this region.
+            #
+            # An error occurred (UnsupportedRegionException) when calling the
+            # DescribeMatchmakingConfigurations operation: This region is not
+            # supported.
+            return 0
+            ;;
+
+        *"(AccessDenied"* | *"(UnauthorizedOperation)"* | *"(UnauthorizedException)"* | *"(AuthorizationError"* | *"not authorized to perform"*)
+            # An error occurred (AccessDenied) when calling the ListUsers
+            # operation: User: ... is not authorized to perform:
+            # iam:ListUsers on resource: ...
+            echo "aws-resource-list: warning: $where: access denied" >&2
+
+            return 0
+            ;;
+    esac
+
+    # Show the last line, which has the error.
+    message=${message%"${message##*[![:space:]]}"}
+    message=${message##*$'\n'}
+    echo "aws-resource-list: error: $where: ${message:-failed}" >&2
+
+    return 1
+}
+
+
+# Writes an AWS command as text, for messages.
+#
+# $@ - AWS call parameters
+#
+# Returns nothing.
+awsResourceList::commandText() {
+    local IFS=" "
+
+    echo "aws $*"
 }
 
 
@@ -4861,7 +4895,7 @@ awsResourceList::awsAndIgnoreSomeErrors() {
 # $1    - `jq` statement to execute.
 # $2-$@ - AWS call.
 #
-# Returns nothing.
+# Returns the status of the AWS call or of jq.
 awsResourceList::awsJq() {
     local jqCommand
 
@@ -4872,21 +4906,121 @@ awsResourceList::awsJq() {
 }
 
 
+# Lists the EKS clusters and their managed node groups. Runs in parallel.
+#
+# Returns 0 on success, 1 when any AWS call failed.
+awsResourceList::eksClusters() {
+    local cluster clusters result
+
+    result=0
+    clusters=$(awsResourceList::queryJson '.clusters[]?' eks list-clusters) || return 1
+
+    for cluster in $clusters; do
+        # The name goes into the jq command below. EKS only allows these
+        # characters.
+        if [[ "$cluster" == *[!A-Za-z0-9_-]* ]]; then
+            continue
+        fi
+
+        awsResourceList::arn eks <<< "cluster:$cluster"
+        awsResourceList::queryParallel '.nodegroups[]? | "nodegroup:'"$cluster"'/" + .' eks list-nodegroups --cluster-name "$cluster" || result=1
+    done
+
+    return "$result"
+}
+
+
+# Lists the services of every ECS cluster. Runs in parallel.
+#
+# Returns 0 on success, 1 when any AWS call failed.
+awsResourceList::ecsServices() {
+    local cluster clusters result
+
+    result=0
+    clusters=$(awsResourceList::queryJson '.clusterArns[]?' ecs list-clusters) || return 1
+
+    for cluster in $clusters; do
+        awsResourceList::queryParallel '.serviceArns[]?' ecs list-services --cluster "$cluster" || result=1
+    done
+
+    return "$result"
+}
+
+
+# Lists the custom EventBridge event buses and the rules on every bus,
+# including the default bus. Runs in parallel.
+#
+# Returns 0 on success, 1 when any AWS call failed.
+awsResourceList::eventBuses() {
+    local arn buses name result
+
+    result=0
+    buses=$(awsResourceList::queryPagedJson '.EventBuses[]? | .Name + "\t" + .Arn' '.NextToken // empty' --next-token events list-event-buses) || return 1
+
+    while IFS=$'\t' read -r name arn; do
+        if [[ -z "$name" ]]; then
+            continue
+        fi
+
+        if [[ "$name" != "default" ]]; then
+            echo "$arn"
+        fi
+
+        awsResourceList::queryParallel '.Rules[]? | .Arn' events list-rules --event-bus-name "$name" || result=1
+    done <<< "$buses"
+
+    return "$result"
+}
+
+
 # Determines if the JSON payload contains credentials or not.
 #
 # $1 - JSON payload.
 #
 # Returns 0 if it does, 1 if it does not.
 awsResourceList::isCredentialsJson() {
-    if ! jq . <<< "$1" &> /dev/null; then
-        return 1
-    fi
+    [[ -n "$(jq -r '.Credentials.AccessKeyId // ""' <<< "$1" 2> /dev/null || :)" ]]
+}
 
-    if [[ -z "$(jq -r '.Credentials // ""' <<< "$json")" ]]; then
-        return 2
-    fi
 
-    return 0
+# Lists customer managed KMS keys and their aliases. AWS managed keys and
+# their "alias/aws/" aliases are left out. Runs in parallel.
+#
+# Returns 0 on success, 1 when any AWS call failed.
+awsResourceList::kmsKeys() {
+    local aliases keys
+
+    aliases=$(awsResourceList::awsCall kms list-aliases) || return 1
+    keys=$(awsResourceList::awsCall kms list-keys) || return 1
+    aliases=${aliases:-null}
+    keys=${keys:-null}
+    jq -r -s '
+        ([.[0].Aliases[]? | select(.AliasName | startswith("alias/aws/")) | .TargetKeyId]) as $awsKeys |
+        (.[0].Aliases[]? | select(.AliasName | startswith("alias/aws/") | not) | .AliasArn),
+        (.[1].Keys[]? | select(.KeyId as $id | $awsKeys | index($id) | not) | .KeyArn)
+    ' <<< "$aliases $keys"
+}
+
+
+# Runs a command as a parallel job. The command writes its own error
+# messages. A failure is counted by `parallel::finish`.
+#
+# $@ - Command to run.
+#
+# Returns nothing.
+awsResourceList::job() {
+    parallel::run awsResourceList::jobRun "$@"
+}
+
+
+# Runs a parallel job. Exits instead of returning an error, so strict mode
+# does not add a stack trace to the message the command already wrote.
+#
+# $@ - Command to run.
+#
+# Returns 0 or exits with 1.
+awsResourceList::jobRun() {
+    "$@" || exit 1
 }
 
 
@@ -4898,740 +5032,975 @@ awsResourceList::isCredentialsJson() {
 #
 # Returns nothing.
 awsResourceList::query() {
-    parallel::run awsResourceList::queryParallel "$@"
+    awsResourceList::job awsResourceList::queryParallel "$@"
 }
+
+
+# Queries the AWS API for an operation that the AWS CLI does not page
+# through on its own. Runs in parallel.
+#
+# $1    - `jq` command.
+# $2    - `jq` command that writes the token for the next page, if any.
+# $3    - Option that passes the token to the next call.
+# $4-$@ - Arguments to pass to the `aws` command.
+#
+# Returns nothing.
+awsResourceList::queryPaged() {
+    awsResourceList::job awsResourceList::queryPagedParallel "$@"
+}
+
+
+# Queries the AWS API for an operation that the AWS CLI does not page
+# through on its own and writes what `jq` finds, without making ARNs.
+#
+# $1    - `jq` command.
+# $2    - `jq` command that writes the token for the next page, if any.
+# $3    - Option that passes the token to the next call.
+# $4-$@ - Arguments to pass to the `aws` command.
+#
+# Returns 0 on success, 1 on failure.
+awsResourceList::queryPagedJson() {
+    local jqCommand json next nextJq nextOption pages
+
+    jqCommand=$1
+    nextJq=$2
+    nextOption=$3
+    shift 3
+    next=
+    pages=0
+
+    while [[ "$pages" -lt 1000 ]]; do
+        pages=$((pages + 1))
+
+        if [[ -n "$next" ]]; then
+            json=$(awsResourceList::awsCall "$@" "$nextOption" "$next") || return 1
+        else
+            json=$(awsResourceList::awsCall "$@") || return 1
+        fi
+
+        if [[ -z "$json" ]]; then
+            return 0
+        fi
+
+        if ! jq -r "$jqCommand" <<< "$json"; then
+            echo "aws-resource-list: error: ${AWS_RESOURCE_LIST_REGION:-global}: $(awsResourceList::commandText "$@"): unexpected response" >&2
+
+            return 1
+        fi
+
+        next=$(jq -r "$nextJq" <<< "$json") || return 1
+
+        if [[ -z "$next" ]]; then
+            return 0
+        fi
+    done
+}
+
+
+# Runs `awsResourceList::queryPagedJson` and makes ARNs from the results.
+#
+# $1    - `jq` command.
+# $2    - `jq` command that writes the token for the next page, if any.
+# $3    - Option that passes the token to the next call.
+# $4-$@ - Arguments to pass to the `aws` command.
+#
+# Returns 0 on success, 1 on failure.
+awsResourceList::queryPagedParallel() {
+    local lines
+
+    lines=$(awsResourceList::queryPagedJson "$@") || return 1
+
+    if [[ -n "$lines" ]]; then
+        awsResourceList::arn "$4" <<< "$lines"
+    fi
+}
+
+
+# Queries the AWS API and writes what `jq` finds, without making ARNs.
+#
+# $1    - `jq` command.
+# $2-$@ - Arguments to pass to the `aws` command.
+#
+# Returns 0 on success, 1 on failure.
+awsResourceList::queryJson() {
+    local jqCommand output
+
+    jqCommand=$1
+    shift
+    output=$(awsResourceList::awsCall "$@") || return 1
+
+    if [[ -z "$output" ]]; then
+        return 0
+    fi
+
+    if ! jq -r "$jqCommand" <<< "$output"; then
+        echo "aws-resource-list: error: ${AWS_RESOURCE_LIST_REGION:-global}: $(awsResourceList::commandText "$@"): unexpected response" >&2
+
+        return 1
+    fi
+}
+
 
 # Queries the AWS API, ran in parallel.
 #
 # $1    - `jq command`
 # $2-$@ - Arguments to pass to the `aws` command.
 #
-# Returns nothing.
+# Returns 0 on success, 1 on failure.
 awsResourceList::queryParallel() {
-    local jqCommand output
-   
-    jqCommand=$1
-    shift
-    output=$(awsResourceList::awsAndIgnoreSomeErrors "$@")
-    
-    if [[ -n "$output" ]]; then
-        jq -r "$jqCommand" <<< "$output" | awsResourceList::arn "$1" || echo -e "ERROR_WITH_STDIN\n$output\nERROR_WITH_STDIN_ARGS: $*" >&2
+    local lines
+
+    lines=$(awsResourceList::queryJson "$@") || return 1
+
+    if [[ -n "$lines" ]]; then
+        awsResourceList::arn "$2" <<< "$lines"
     fi
 }
 
 
-# Determines if a region supports a service.
+# Determines if a region has an endpoint for a service by looking up the
+# host name. When `getent` is not installed (macOS), every service is called
+# and errors for missing endpoints are skipped, which is slower.
 #
-# $1 - Service
+# $1 - Endpoint prefix of the service, such as "monitoring" for CloudWatch.
 #
-# Uses `$AWS_DEFAULT_REGION`.
+# Uses `$AWS_RESOURCE_LIST_REGION`.
 #
 # Returns true (0) if the region supports the service. If not, any other
 # value is returned.
 awsResourceList::regionSupports() {
-    getent hosts "$1.$AWS_DEFAULT_REGION.amazonaws.com" &> /dev/null
+    if ! command -v getent > /dev/null 2>&1; then
+        return 0
+    fi
+
+    getent hosts "$1.$AWS_RESOURCE_LIST_REGION.amazonaws.com" > /dev/null 2>&1
 }
 
 
-# Displays an S3 bucket if it is in the matching region
+# Checks that only known options were passed, so a typo does not change
+# what is scanned.
 #
-# $1 - Bucket name.
-# $2 - Region that we're scanning.
+# $@ - Command-line arguments.
 #
-# Returns nothing.
-awsResourceList::s3Bucket() {
-    local location
-    
-    location=$(aws s3api get-bucket-location --bucket "$1" | jq -r ".LocationConstraint")
+# Returns 0, or exits with 1 after writing a message.
+awsResourceList::checkOptions() {
+    local arg
 
-    if [[ "$location" == "$2" ]]; then
-        echo "fake_arn:aws:s3:$2:$AWS_RESOURCE_LIST_ACCOUNT_ID:bucket:$location"
+    for arg in "$@"; do
+        case "$arg" in
+            --account=?* | --help | --mfa | --parallel=?* | --regions=?* | --role=?*)
+                ;;
+
+            *)
+                echo "Unknown option: $arg (see --help)" >&2
+
+                exit 1
+                ;;
+        esac
+    done
+}
+
+
+# Writes the account ID of the current credentials and makes sure it matches
+# the requested account. Sets AWS_RESOURCE_LIST_ACCOUNT_ID.
+#
+# $1 - Requested account ID, may be empty.
+#
+# Returns 0 on success, 1 on an error after writing a message.
+awsResourceList::getAccountId() {
+    local accountId
+
+    if ! accountId=$(awsResourceList::awsJq '.Account' sts get-caller-identity) || [[ -z "$accountId" ]]; then
+        echo "Unable to get the account ID. Check your AWS credentials." >&2
+
+        return 1
     fi
+
+    if [[ -n "$1" && "$1" != "$accountId" ]]; then
+        echo "The credentials are for account $accountId, not $1." >&2
+
+        return 1
+    fi
+
+    AWS_RESOURCE_LIST_ACCOUNT_ID=$accountId
+    export AWS_RESOURCE_LIST_ACCOUNT_ID
+}
+
+
+# Finds the regions to scan. Without a list, this is "global" and every
+# region that is enabled in the account. With a list, regions that are not
+# enabled are skipped with a warning and unknown regions are an error.
+#
+# $1    - Name of the array variable that gets the regions.
+# $2-$@ - Requested regions, optional.
+#
+# Returns 0 on success, 1 on an error after writing a message.
+awsResourceList::getRegions() {
+    local all line found requested result target
+
+    target=$1
+    shift
+    result=()
+
+    if ! all=$(awsResourceList::awsJq '.Regions[]? | .RegionName + " " + (.OptInStatus // "opt-in-not-required")' ec2 describe-regions --all-regions --region us-east-1); then
+        if [[ $# -eq 0 ]]; then
+            echo "Unable to list the regions. Use --regions to name them." >&2
+
+            return 1
+        fi
+
+        echo "aws-resource-list: warning: unable to list the regions; scanning them as given." >&2
+        all=
+    fi
+
+    if [[ $# -eq 0 ]]; then
+        result=( global )
+
+        while IFS= read -r line; do
+            if [[ -n "$line" && "$line" != *" not-opted-in" ]]; then
+                result[${#result[@]}]=${line%% *}
+            fi
+        done <<< "$(sort <<< "$all")"
+    else
+        for requested in "$@"; do
+            if [[ "$requested" == "global" ]]; then
+                result[${#result[@]}]=$requested
+                continue
+            fi
+
+            if [[ -z "$requested" || "$requested" == *[!a-z0-9-]* ]]; then
+                echo "Invalid region name: $requested" >&2
+
+                return 1
+            fi
+
+            if [[ -z "$all" ]]; then
+                result[${#result[@]}]=$requested
+                continue
+            fi
+
+            found=
+
+            while IFS= read -r line; do
+                if [[ "${line%% *}" == "$requested" ]]; then
+                    found=${line#* }
+                fi
+            done <<< "$all"
+
+            if [[ -z "$found" ]]; then
+                echo "Unknown region: $requested" >&2
+
+                return 1
+            fi
+
+            if [[ "$found" == "not-opted-in" ]]; then
+                echo "aws-resource-list: warning: $requested is not enabled in this account; skipping it." >&2
+                continue
+            fi
+
+            result[${#result[@]}]=$requested
+        done
+    fi
+
+    if [[ "${#result[@]}" -eq 0 ]]; then
+        echo "No regions to scan." >&2
+
+        return 1
+    fi
+
+    local "$target" && assign::array "$target" ${result[@]+"${result[@]}"}
 }
 
 
 # Scans global resources. This is limited to just the global-ish services.
-#
-# $1 - Account ID
+# Their APIs are in us-east-1, except Global Accelerator.
 #
 # Returns nothing.
 awsResourceList::scanGlobal() {
-    unset AWS_DEFAULT_REGION
+    AWS_RESOURCE_LIST_REGION=
+    AWS_REGION=us-east-1
+    AWS_DEFAULT_REGION=us-east-1
+    export AWS_RESOURCE_LIST_REGION AWS_REGION AWS_DEFAULT_REGION
+
+    # budgets
+    awsResourceList::query '.Budgets[]? | "budget:" + .BudgetName' budgets describe-budgets --account-id "$AWS_RESOURCE_LIST_ACCOUNT_ID"
+
+    # cloudfront
+    awsResourceList::query '.CloudFrontOriginAccessIdentityList.Items[]? | "originAccessIdentity:" + .Id' cloudfront list-cloud-front-origin-access-identities
+    awsResourceList::query '.DistributionList.Items[]? | .ARN' cloudfront list-distributions
+
+    # globalaccelerator
+    awsResourceList::query '.Accelerators[]? | .AcceleratorArn' globalaccelerator list-accelerators --region us-west-2
 
     # iam
-    awsResourceList::query '.Groups[] | .Arn' iam list-groups
-    awsResourceList::query '.InstanceProfiles[] | .Arn' iam list-instance-profiles
-    awsResourceList::query '.OpenIDConnectProviderList[] | .Arn' iam list-open-id-connect-providers
-    awsResourceList::query '.Policies[] | .Arn' iam list-policies --scope Local
-    awsResourceList::query '.Roles[] | .Arn' iam list-roles
-    awsResourceList::query '.SAMLProviderList[] | .Arn' iam list-saml-providers
-    awsResourceList::query '.ServerCertificateMetadataList[] | .Arn' iam list-server-certificates
-    awsResourceList::query '.Users[] | .Arn' iam list-users
+    awsResourceList::query '.Groups[]? | .Arn' iam list-groups
+    awsResourceList::query '.InstanceProfiles[]? | .Arn' iam list-instance-profiles
+    awsResourceList::query '.OpenIDConnectProviderList[]? | .Arn' iam list-open-id-connect-providers
+    awsResourceList::query '.Policies[]? | .Arn' iam list-policies --scope Local
+    awsResourceList::query '.Roles[]? | .Arn' iam list-roles
+    awsResourceList::query '.SAMLProviderList[]? | .Arn' iam list-saml-providers
+    awsResourceList::query '.ServerCertificateMetadataList[]? | .Arn' iam list-server-certificates
+    awsResourceList::query '.Users[]? | .Arn' iam list-users
+
+    # lightsail - distributions are only in us-east-1
+    awsResourceList::queryPaged '.distributions[]? | .arn' '.nextPageToken // empty' --page-token lightsail get-distributions
+
+    # route53
+    awsResourceList::query '.HealthChecks[]? | "healthCheck:" + .Id' route53 list-health-checks
+    awsResourceList::query '.HostedZones[]? | "hostedZone:" + .Id + ":hostedZoneName/" + .Name' route53 list-hosted-zones
+    awsResourceList::query '.QueryLoggingConfigs[]? | "queryLoggingConfig:" + .Id' route53 list-query-logging-configs
+    awsResourceList::query '.DelegationSets[]? | "delegationSet:" + .Id' route53 list-reusable-delegation-sets
+    awsResourceList::query '.TrafficPolicySummaries[]? | "trafficPolicy:" + .Id + ":trafficPolicyName/" + .Name' route53 list-traffic-policies
+    awsResourceList::query '.TrafficPolicyInstances[]? | "trafficPolicyInstance:" + .Id + ":trafficPolicyName/" + .Name' route53 list-traffic-policy-instances
+
+    # route53domains
+    awsResourceList::query '.Domains[]? | "domain:" + .DomainName' route53domains list-domains
+    awsResourceList::query '.Operations[]? | "operation:" + .OperationId' route53domains list-operations
 
     # s3
+    awsResourceList::query '.Buckets[]? | .BucketArn // ("arn:aws:s3:::" + .Name)' s3api list-buckets
 
-    # s3api
-    awsResourceList::query '.Buckets[] | "bucket:" + .Name' s3api list-buckets
+    # shield
+    awsResourceList::query '.Protections[]? | .ProtectionArn // ("protection:" + .Id + ":protectionName/" + .Name)' shield list-protections
+
+    # wafv2 - web ACLs for CloudFront
+    awsResourceList::queryPaged '.RuleGroups[]? | .ARN' '.NextMarker // empty' --next-marker wafv2 list-rule-groups --scope CLOUDFRONT
+    awsResourceList::queryPaged '.WebACLs[]? | .ARN' '.NextMarker // empty' --next-marker wafv2 list-web-acls --scope CLOUDFRONT
 }
+
 
 # Scans a region for all resources.
 #
-# $1 - Account ID
-# $2 - Region to scan
+# $1 - Region to scan
 #
 # Returns nothing.
 awsResourceList::scanRegion() {
-    local accountId region
-
-    accountId=$1
-    region=$2
-    AWS_DEFAULT_REGION=$2
-    export AWS_DEFAULT_REGION
+    # AWS_REGION takes precedence over AWS_DEFAULT_REGION, so both are set.
+    AWS_RESOURCE_LIST_REGION=$1
+    AWS_REGION=$1
+    AWS_DEFAULT_REGION=$1
+    export AWS_RESOURCE_LIST_REGION AWS_REGION AWS_DEFAULT_REGION
 
     # acm
     if awsResourceList::regionSupports acm; then
-        awsResourceList::query '.CertificateSummaryList[] | .CertificateArn + "\t" + .DomainName' acm list-certificates
+        awsResourceList::query '.CertificateSummaryList[]? | .CertificateArn + "\t" + .DomainName' acm list-certificates --includes keyTypes=RSA_1024,RSA_2048,RSA_3072,RSA_4096,EC_prime256v1,EC_secp384r1,EC_secp521r1
+    fi
+
+    # acm-pca
+    if awsResourceList::regionSupports acm-pca; then
+        awsResourceList::query '.CertificateAuthorities[]? | .Arn' acm-pca list-certificate-authorities
     fi
 
     # apigateway
     if awsResourceList::regionSupports apigateway; then
-        awsResourceList::query '.items[] | "apiKey:" + .id + ":apiKeyName/" + .name' apigateway get-api-keys
-        awsResourceList::query '.items[] | "clientCertificate:" + .clientCertificateId' apigateway get-client-certificates
-        awsResourceList::query '.items[] | "domainName:" + .domainName' apigateway get-domain-names
-        awsResourceList::query '.items[] | "restApi:" + .id + ":restApiName/" + .name' apigateway get-rest-apis
-        awsResourceList::query '.items[] | "usagePlan:" + .id + ":usagePlanName/" + .name' apigateway get-usage-plans
+        awsResourceList::query '.items[]? | "apiKey:" + .id + ":apiKeyName/" + .name' apigateway get-api-keys
+        awsResourceList::query '.items[]? | "clientCertificate:" + .clientCertificateId' apigateway get-client-certificates
+        awsResourceList::query '.items[]? | "domainName:" + .domainName' apigateway get-domain-names
+        awsResourceList::query '.items[]? | "restApi:" + .id + ":restApiName/" + .name' apigateway get-rest-apis
+        awsResourceList::query '.items[]? | "usagePlan:" + .id + ":usagePlanName/" + .name' apigateway get-usage-plans
+    fi
+
+    # apigatewayv2 - HTTP and WebSocket APIs
+    if awsResourceList::regionSupports apigateway; then
+        awsResourceList::query '.Items[]? | "api:" + .ApiId + ":apiName/" + .Name' apigatewayv2 get-apis
     fi
 
     # application-autoscaling
     if awsResourceList::regionSupports application-autoscaling; then
-        awsResourceList::query '.ScalingPolicies[] | .PolicyArn' application-autoscaling describe-scaling-policies --service-namespace appstream
-        awsResourceList::query '.ScalingPolicies[] | .PolicyArn' application-autoscaling describe-scaling-policies --service-namespace dynamodb
-        awsResourceList::query '.ScalingPolicies[] | .PolicyArn' application-autoscaling describe-scaling-policies --service-namespace ec2
-        awsResourceList::query '.ScalingPolicies[] | .PolicyArn' application-autoscaling describe-scaling-policies --service-namespace ecs
-        awsResourceList::query '.ScalingPolicies[] | .PolicyArn' application-autoscaling describe-scaling-policies --service-namespace elasticmapreduce
+        awsResourceList::query '.ScalingPolicies[]? | .PolicyARN' application-autoscaling describe-scaling-policies --service-namespace appstream
+        awsResourceList::query '.ScalingPolicies[]? | .PolicyARN' application-autoscaling describe-scaling-policies --service-namespace dynamodb
+        awsResourceList::query '.ScalingPolicies[]? | .PolicyARN' application-autoscaling describe-scaling-policies --service-namespace ec2
+        awsResourceList::query '.ScalingPolicies[]? | .PolicyARN' application-autoscaling describe-scaling-policies --service-namespace ecs
+        awsResourceList::query '.ScalingPolicies[]? | .PolicyARN' application-autoscaling describe-scaling-policies --service-namespace elasticmapreduce
+    fi
+
+    # apprunner
+    if awsResourceList::regionSupports apprunner; then
+        awsResourceList::queryPaged '.ServiceSummaryList[]? | .ServiceArn' '.NextToken // empty' --next-token apprunner list-services
     fi
 
     # appstream
-    if awsResourceList::regionSupports appstream; then
-        awsResourceList::query '.DirectoryConfigs[] | "directoryConfig:" + .DirectoryName' appstream describe-directory-configs
-        awsResourceList::query '.Fleets[] | .Arn' appstream describe-fleets
-        awsResourceList::query '.ImageBuilders[] | .Arn' appstream describe-image-builders
-        awsResourceList::query '.Images[] | select(.Arn | contains("::image/") | not) | .Arn' appstream describe-images
-        awsResourceList::query '.Stacks[] | .Arn' appstream describe-stacks
+    if awsResourceList::regionSupports appstream2; then
+        awsResourceList::query '.DirectoryConfigs[]? | "directoryConfig:" + .DirectoryName' appstream describe-directory-configs
+        awsResourceList::query '.Fleets[]? | .Arn' appstream describe-fleets
+        awsResourceList::query '.ImageBuilders[]? | .Arn' appstream describe-image-builders
+        awsResourceList::query '.Images[]? | select(.Arn | contains("::image/") | not) | .Arn' appstream describe-images
+        awsResourceList::query '.Stacks[]? | .Arn' appstream describe-stacks
+    fi
+
+    # appsync
+    if awsResourceList::regionSupports appsync; then
+        awsResourceList::query '.graphqlApis[]? | .arn' appsync list-graphql-apis
     fi
 
     # athena
     if awsResourceList::regionSupports athena; then
-        awsResourceList::query '.NamedQueryIds[] | "namedQuery:" + .' athena list-named-queries
-        awsResourceList::query '.QueryExecutionIds[] | "queryExecution:" + .' athena list-query-executions
+        awsResourceList::query '.NamedQueryIds[]? | "namedQuery:" + .' athena list-named-queries
+        awsResourceList::query '.WorkGroups[]? | "workGroup:" + .Name' athena list-work-groups
     fi
 
     # autoscaling
     if awsResourceList::regionSupports autoscaling; then
-        awsResourceList::query '.AutoScalingGroups[] | .AutoScalingGroupARN' autoscaling describe-auto-scaling-groups
-        awsResourceList::query '.LaunchConfigurations[] | .LaunchConfigurationARN' autoscaling describe-launch-configurations
+        awsResourceList::query '.AutoScalingGroups[]? | .AutoScalingGroupARN' autoscaling describe-auto-scaling-groups
+        awsResourceList::query '.LaunchConfigurations[]? | .LaunchConfigurationARN' autoscaling describe-launch-configurations
+    fi
+
+    # backup
+    if awsResourceList::regionSupports backup; then
+        awsResourceList::query '.BackupPlansList[]? | .BackupPlanArn' backup list-backup-plans
+        awsResourceList::query '.BackupVaultList[]? | .BackupVaultArn' backup list-backup-vaults
     fi
 
     # batch
     if awsResourceList::regionSupports batch; then
-        awsResourceList::query '.jobQueues[] | .jobQueueArn' batch describe-job-queues
-    fi
-
-    # budgets
-    if awsResourceList::regionSupports budgets; then
-        awsResourceList::query '.Budgets[] | "budget:" + .BudgetName' budgets describe-budgets --account-id "$AWS_RESOURCE_LIST_ACCOUNT_ID"
+        awsResourceList::query '.computeEnvironments[]? | .computeEnvironmentArn' batch describe-compute-environments
+        awsResourceList::query '.jobQueues[]? | .jobQueueArn' batch describe-job-queues
     fi
 
     # clouddirectory
     if awsResourceList::regionSupports clouddirectory; then
-        awsResourceList::query '.Directories[] | .DirectoryArn' clouddirectory list-directories
+        awsResourceList::query '.Directories[]? | .DirectoryArn' clouddirectory list-directories
     fi
 
-    # cloudformation
+    # cloudformation - deleted stacks are left out
     if awsResourceList::regionSupports cloudformation; then
-        awsResourceList::query '.StackSummaries[] | .StackId' cloudformation list-stacks
-    fi
-
-    # cloudfront
-    if awsResourceList::regionSupports cloudfront; then
-        awsResourceList::query '.CloudFrontOriginAccessIdentityList.Items[] | "originAccessIdentitiy:" + .Id' cloudfront list-cloud-front-origin-access-identities
-        awsResourceList::query '.DistributionList.Items[] | .ARN' cloudfront list-distributions
-        awsResourceList::query '.StreamingDistributionsList.Items[] | .ARN' cloudfront list-streaming-distributions
-    fi
-
-    # cloudhsm
-    if awsResourceList::regionSupports cloudhsm; then
-        awsResourceList::query '.HapgList[] | "hapg:" + .' cloudhsm list-hapgs
-        awsResourceList::query '.HsmList[] | "hsm:" + .' cloudhsm list-hsms
-        awsResourceList::query '.ClientList[] | "lunaClient:" + .' cloudhsm list-luna-clients
+        awsResourceList::query '.StackSummaries[]? | select(.StackStatus != "DELETE_COMPLETE") | .StackId' cloudformation list-stacks
     fi
 
     # cloudhsmv2
     if awsResourceList::regionSupports cloudhsmv2; then
-        awsResourceList::query '.Backups[] | "backup:" + .BackupId' cloudhsmv2 describe-backups
-        awsResourceList::query '.Clusters[] | "cluster:" + .ClusterId' cloudhsmv2 describe-clusters
+        awsResourceList::query '.Backups[]? | "backup:" + .BackupId' cloudhsmv2 describe-backups
+        awsResourceList::query '.Clusters[]? | "cluster:" + .ClusterId' cloudhsmv2 describe-clusters
     fi
 
     # cloudsearch
     if awsResourceList::regionSupports cloudsearch; then
-        awsResourceList::query '.DomainNames[] | "domain:" + .key' cloudsearch list-domain-names
+        awsResourceList::query '.DomainNames // {} | keys[] | "domain:" + .' cloudsearch list-domain-names
     fi
 
-    # cloudsearchdomain
-
-    # cloudtrail
+    # cloudtrail - trails from other regions are left out
     if awsResourceList::regionSupports cloudtrail; then
-        awsResourceList::query '.trailList[] | .TrailARN' cloudtrail describe-trails
+        awsResourceList::query '.trailList[]? | .TrailARN' cloudtrail describe-trails --no-include-shadow-trails
     fi
 
     # cloudwatch
-    if awsResourceList::regionSupports cloudwatch; then
-        awsResourceList::query '.MetricAlarms[] | .AlarmArn' cloudwatch describe-alarms
+    if awsResourceList::regionSupports monitoring; then
+        awsResourceList::query '(.MetricAlarms[]?, .CompositeAlarms[]?, .LogAlarms[]?) | .AlarmArn' cloudwatch describe-alarms --alarm-types MetricAlarm CompositeAlarm LogAlarm
+        awsResourceList::query '.DashboardEntries[]? | .DashboardArn' cloudwatch list-dashboards
     fi
 
     # codebuild
     if awsResourceList::regionSupports codebuild; then
-        awsResourceList::query '.projects[] | "project:" + .' codebuild list-projects
+        awsResourceList::query '.projects[]? | "project:" + .' codebuild list-projects
     fi
 
     # codecommit
     if awsResourceList::regionSupports codecommit; then
-        awsResourceList::query '.repositories[] | "repository:" + .repositoryId + ":repositoryName/" + .repositoryName' codecommit list-repositories
+        awsResourceList::query '.repositories[]? | "repository:" + .repositoryId + ":repositoryName/" + .repositoryName' codecommit list-repositories
     fi
 
     # codepipeline
     if awsResourceList::regionSupports codepipeline; then
-        awsResourceList::query '.pipelines[] | "pipeline:" + .name' codepipeline list-pipelines
-    fi
-
-    # codestar
-    if awsResourceList::regionSupports codestar; then
-        awsResourceList::query '.projects[] | .projectArn' codestar list-projects
+        awsResourceList::query '.pipelines[]? | "pipeline:" + .name' codepipeline list-pipelines
     fi
 
     # cognito-identity
     if awsResourceList::regionSupports cognito-identity; then
-        awsResourceList::query '.IdentityPools[] | "identityPool:" + .IdentityPoolId + ":identityPoolName/" + .IdentityPoolName' cognito-identity list-identity-pools --max-results 60
+        awsResourceList::query '.IdentityPools[]? | "identityPool:" + .IdentityPoolId + ":identityPoolName/" + .IdentityPoolName' cognito-identity list-identity-pools --max-results 60
     fi
 
     # cognito-idp
     if awsResourceList::regionSupports cognito-idp; then
-        awsResourceList::query '.UserPools[] | "userPool:" + .Id + ":userPoolName/" + .Name' cognito-idp list-user-pools --max-results 60
+        awsResourceList::query '.UserPools[]? | "userPool:" + .Id + ":userPoolName/" + .Name' cognito-idp list-user-pools --max-results 60
     fi
-
-    # cognito-sync
 
     # configservice
-    if awsResourceList::regionSupports configservice; then
-        awsResourceList::query '.ConfigRules[] | .ConfigRuleArn' configservice describe-config-rules
+    if awsResourceList::regionSupports config; then
+        awsResourceList::query '.ConfigRules[]? | .ConfigRuleArn' configservice describe-config-rules
+        awsResourceList::query '.ConfigurationRecorders[]? | .arn // ("configurationRecorder:" + .name)' configservice describe-configuration-recorders
     fi
-
-    # cur
 
     # datapipeline
     if awsResourceList::regionSupports datapipeline; then
-        awsResourceList::query '.pipelineIdList[] | "pipeline:" + .id + ":pipelineName/" + .name' datapipeline list-pipelines
+        awsResourceList::query '.pipelineIdList[]? | "pipeline:" + .id + ":pipelineName/" + .name' datapipeline list-pipelines
     fi
 
     # dax
     if awsResourceList::regionSupports dax; then
-        awsResourceList::query '.Clusters[] | .ClusterArn' dax describe-clusters
+        awsResourceList::query '.Clusters[]? | .ClusterArn' dax describe-clusters
     fi
 
     # deploy
-    if awsResourceList::regionSupports deploy; then
-        awsResourceList::query '.applications[] | "application:" + .' deploy list-applications
-        awsResourceList::query '.deployments[] | "deployment:" + .' deploy list-deployments
-        awsResourceList::query '.tokenNameList[] | "gitHubAccountToken:" + .' deploy list-git-hub-account-token-names
-        awsResourceList::query '.instanceNames[] | "onPremisesInstance:" + .' deploy list-on-premises-instances
+    if awsResourceList::regionSupports codedeploy; then
+        awsResourceList::query '.applications[]? | "application:" + .' deploy list-applications
+        awsResourceList::query '.deployments[]? | "deployment:" + .' deploy list-deployments
+        awsResourceList::query '.tokenNameList[]? | "gitHubAccountToken:" + .' deploy list-git-hub-account-token-names
+        awsResourceList::query '.instanceNames[]? | "onPremisesInstance:" + .' deploy list-on-premises-instances
     fi
 
     # devicefarm
     if awsResourceList::regionSupports devicefarm; then
-        awsResourceList::query '.projects[] | .arn' devicefarm list-projects
+        awsResourceList::query '.projects[]? | .arn' devicefarm list-projects
     fi
 
     # directconnect
     if awsResourceList::regionSupports directconnect; then
-        awsResourceList::query '.connections[] | "connection:" + .connectionId' directconnect describe-connections
-        awsResourceList::query '.interconnects[] | "interconnect:" + .interconnectId' directconnect describe-interconnects
-        awsResourceList::query '.lags[] | "lag:" + .lagId + ":lagName/" + .lagName' directconnect describe-lags
-        awsResourceList::query '.virtualGateways[] | "virtualGateway:" + .virtualGatewayId' directconnect describe-virtual-gateways
-        awsResourceList::query '.virtualInterfaces[] | "virtualInterface:" + .virtualInterfaceId' directconnect describe-virtual-interfaces
+        awsResourceList::query '.connections[]? | "connection:" + .connectionId' directconnect describe-connections
+        awsResourceList::query '.interconnects[]? | "interconnect:" + .interconnectId' directconnect describe-interconnects
+        awsResourceList::query '.lags[]? | "lag:" + .lagId + ":lagName/" + .lagName' directconnect describe-lags
+        awsResourceList::query '.virtualGateways[]? | "virtualGateway:" + .virtualGatewayId' directconnect describe-virtual-gateways
+        awsResourceList::query '.virtualInterfaces[]? | "virtualInterface:" + .virtualInterfaceId' directconnect describe-virtual-interfaces
     fi
-    
+
     # discovery
     if awsResourceList::regionSupports discovery; then
-        awsResourceList::query '.Snapshots[] | "agent:" + .agentId' discovery describe-agents
-        awsResourceList::query '.exportsInfo[] | "exportConfiguration:" + .exportId' discovery describe-export-configurations
-        awsResourceList::query '.exportsInfo[] | "exportTask:" + .exportId' discovery describe-export-tasks
+        awsResourceList::query '.agentsInfo[]? | "agent:" + .agentId' discovery describe-agents
+        awsResourceList::query '.exportsInfo[]? | "exportTask:" + .exportId' discovery describe-export-tasks
     fi
 
     # dms
     if awsResourceList::regionSupports dms; then
-        awsResourceList::query '.Certificates[] | .CertificateArn' dms describe-certificates
-        awsResourceList::query '.Endpoints[] | .EndpointArn' dms describe-endpoints
-        awsResourceList::query '.ReplicationInstances[] | .ReplicationInstanceArn' dms describe-replication-instances
-        awsResourceList::query '.ReplicationTasks[] | .ReplicationTaskArn' dms describe-replication-tasks
+        awsResourceList::query '.Certificates[]? | .CertificateArn' dms describe-certificates
+        awsResourceList::query '.Endpoints[]? | .EndpointArn' dms describe-endpoints
+        awsResourceList::query '.ReplicationInstances[]? | .ReplicationInstanceArn' dms describe-replication-instances
+        awsResourceList::query '.ReplicationTasks[]? | .ReplicationTaskArn' dms describe-replication-tasks
     fi
 
     # ds
     if awsResourceList::regionSupports ds; then
-        awsResourceList::query '.DirectoryDescriptions[] | "directory:" + .DirectoryId' ds describe-directories
-        awsResourceList::query '.Snapshots[] | "snapshot:" + .SnapshotId' ds describe-snapshots
-        awsResourceList::query '.Trusts[] | "trust:" + .TrustId' ds describe-trusts
+        awsResourceList::query '.DirectoryDescriptions[]? | "directory:" + .DirectoryId' ds describe-directories
+        awsResourceList::query '.Snapshots[]? | "snapshot:" + .SnapshotId' ds describe-snapshots
+        awsResourceList::query '.Trusts[]? | "trust:" + .TrustId' ds describe-trusts
     fi
 
     # dynamodb
     if awsResourceList::regionSupports dynamodb; then
-        awsResourceList::query '.TableNames[] | "table:" + .' dynamodb list-tables
+        awsResourceList::query '.BackupSummaries[]? | .BackupArn' dynamodb list-backups
+        awsResourceList::query '.TableNames[]? | "table:" + .' dynamodb list-tables
     fi
 
     # dynamodbstreams
-    if awsResourceList::regionSupports dynamodbstreams; then
-        awsResourceList::query '.Streams[] | .StreamArn + "\t" + .TableName' dynamodbstreams list-streams
+    if awsResourceList::regionSupports streams.dynamodb; then
+        awsResourceList::query '.Streams[]? | .StreamArn + "\t" + .TableName' dynamodbstreams list-streams
     fi
 
     # ec2
     if awsResourceList::regionSupports ec2; then
-        awsResourceList::query '.Addresses[] | "elasticIp:" + .AllocationId' ec2 describe-addresses
-        awsResourceList::query '.BundleTasks[] | "bundleTask:" + .BundleId' ec2 describe-bundle-tasks
-        awsResourceList::query '.Instances[] | "classicLink:" + .InstanceId' ec2 describe-classic-link-instances
-        awsResourceList::query '.ConversionTasks[] | "conversionTask:" + .ConversionTaskId' ec2 describe-conversion-tasks
-        awsResourceList::query '.CustomerGateways[] | "customerGateway:" + .CustomerGatewayId' ec2 describe-customer-gateways
-        awsResourceList::query '.DhcpOptions[] | "dhcpOptions:" + .DhcpOptionsId' ec2 describe-dhcp-options
-        awsResourceList::query '.EgressOnlyInternetGateways[] | "egressOnlyInternetGateway:" + .EgressOnlyInternetGatewayId' ec2 describe-egress-only-internet-gateways
-        awsResourceList::query '.ElasticGpuSet[] | "elasticGpu:" + .ElasticGpuId' ec2 describe-elastic-gpus
-        awsResourceList::query '.ExportTasks[] | "exportTask:" + .ExportTaskId' ec2 describe-export-tasks
-        awsResourceList::query '.FlowLogs[] | "flowLog:" + .FlowLogId + ":resourceId/" + .ResourceId' ec2 describe-flow-logs
-        awsResourceList::query '.FpgaImages[] | "fpgaImage:" + .FpgaImageId' ec2 describe-fpga-images
-        awsResourceList::query '.HostReservationSet[] | "hostReservation:" + .HostReservationId' ec2 describe-host-reservations
-        awsResourceList::query '.Hosts[] | "host:" + .HostId' ec2 describe-hosts
-        awsResourceList::query '.IamInstanceProfileAssociations[] | "instanceProfileAssociation:" + .AssociationId' ec2 describe-iam-instance-profile-associations
-        awsResourceList::query '.Images[] | "image:" + .ImageId' ec2 describe-images --owner self
-        awsResourceList::query '.ImportImageTasks[] | "importImageTask:" + .ImportTaskId' ec2 describe-import-image-tasks
-        awsResourceList::query '.ImportSnapshotTasks[] | "importSnapshotTask:" + .ImportTaskId' ec2 describe-import-snapshot-tasks
-        awsResourceList::query '.Reservations[] | .Instances[] | "instance:" + .InstanceId' ec2 describe-instances
-        awsResourceList::query '.InternetGateways[] | "internetGateway:" + .InternetGatewayId' ec2 describe-internet-gateways
-        awsResourceList::query '.KeyPairs[] | "keyPair:" + .KeyName' ec2 describe-key-pairs
-        awsResourceList::query '.MovingAddressStatuses[] | "movingAddresses:" + .PublicIp' ec2 describe-moving-addresses
-        awsResourceList::query '.NatGateways[] | "natGateway:" + .NatGatewayId' ec2 describe-nat-gateways
-        awsResourceList::query '.NetworkAcls[] | .NetworkAclId' ec2 describe-network-acls
-        awsResourceList::query '.NetworkInterfaces[] | .NetworkInterfaceId' ec2 describe-network-interfaces
-        awsResourceList::query '.PlacementGroups[] | "placementGroup:" + .GroupName' ec2 describe-placement-groups
-        awsResourceList::query '.PrefixLists[] | "prefixList:" + .PrefixListId + ":prefixListName/" + .PrefixListName' ec2 describe-prefix-lists
-        awsResourceList::query '.ReservedInstances[] | "reservedInstance:" + .ReservedInstanceId' ec2 describe-reserved-instances
-        awsResourceList::query '.RouteTables[] | "routeTable:" + .RouteTableId' ec2 describe-route-tables
-        awsResourceList::query '.ScheduledInstanceSet[] | "scheduledInstance:" + .ScheduledInstanceId' ec2 describe-scheduled-instances
-        awsResourceList::query '.SecurityGroups[] | "securityGroup:" + .GroupId' ec2 describe-security-groups
-        awsResourceList::query '.Snapshots[] | "snapshot:" + .SnapshotId' ec2 describe-snapshots --owner-id self
-        awsResourceList::query '.SpotFleetRequestConfigs[] | "spotFleetRequest:" + .SpotFleetRequestId' ec2 describe-spot-fleet-requests
-        awsResourceList::query '.SpotInstanceRequests[] | "spotInstanceRequest:" + .SpotInstanceRequestId' ec2 describe-spot-instance-requests
-        awsResourceList::query '.Subnets[] | "subnet:" + .SubnetId' ec2 describe-subnets
-        awsResourceList::query '.Volumes[] | "volume:" + .VolumeId' ec2 describe-volumes
-        awsResourceList::query '.VpcEndpoints[] | "vpcEndpoint:" + .VpcEndpointId' ec2 describe-vpc-endpoints
-        awsResourceList::query '.VpcPeeringConnections[] | "vpcPeeringConnection:" + .VpcPeeringConnectionId' ec2 describe-vpc-peering-connections
-        awsResourceList::query '.Vpcs[] | "vpc:" + .VpcId' ec2 describe-vpcs
-        awsResourceList::query '.VpnConnections[] | "vpnConnection:" + .VpnConnectionId' ec2 describe-vpn-connections
-        awsResourceList::query '.VpnGateways[] | "vpnGateway:" + .VpnGatewayId' ec2 describe-vpn-gateways
+        awsResourceList::query '.Addresses[]? | "elasticIp:" + .AllocationId' ec2 describe-addresses
+        awsResourceList::query '.BundleTasks[]? | "bundleTask:" + .BundleId' ec2 describe-bundle-tasks
+        awsResourceList::query '.CapacityReservations[]? | .CapacityReservationArn' ec2 describe-capacity-reservations
+        awsResourceList::query '.ClientVpnEndpoints[]? | "clientVpnEndpoint:" + .ClientVpnEndpointId' ec2 describe-client-vpn-endpoints
+        awsResourceList::query '.ConversionTasks[]? | "conversionTask:" + .ConversionTaskId' ec2 describe-conversion-tasks
+        awsResourceList::query '.CustomerGateways[]? | "customerGateway:" + .CustomerGatewayId' ec2 describe-customer-gateways
+        awsResourceList::query '.DhcpOptions[]? | "dhcpOptions:" + .DhcpOptionsId' ec2 describe-dhcp-options
+        awsResourceList::query '.EgressOnlyInternetGateways[]? | "egressOnlyInternetGateway:" + .EgressOnlyInternetGatewayId' ec2 describe-egress-only-internet-gateways
+        awsResourceList::query '.ExportTasks[]? | "exportTask:" + .ExportTaskId' ec2 describe-export-tasks
+        awsResourceList::query '.Fleets[]? | "fleet:" + .FleetId' ec2 describe-fleets
+        awsResourceList::query '.FlowLogs[]? | "flowLog:" + .FlowLogId + ":resourceId/" + .ResourceId' ec2 describe-flow-logs
+        awsResourceList::query '.FpgaImages[]? | "fpgaImage:" + .FpgaImageId' ec2 describe-fpga-images --owners self
+        awsResourceList::query '.HostReservationSet[]? | "hostReservation:" + .HostReservationId' ec2 describe-host-reservations
+        awsResourceList::query '.Hosts[]? | "host:" + .HostId' ec2 describe-hosts
+        awsResourceList::query '.IamInstanceProfileAssociations[]? | "instanceProfileAssociation:" + .AssociationId' ec2 describe-iam-instance-profile-associations
+        awsResourceList::query '.Images[]? | "image:" + .ImageId' ec2 describe-images --owners self
+        awsResourceList::query '.ImportImageTasks[]? | "importImageTask:" + .ImportTaskId' ec2 describe-import-image-tasks
+        awsResourceList::query '.ImportSnapshotTasks[]? | "importSnapshotTask:" + .ImportTaskId' ec2 describe-import-snapshot-tasks
+        awsResourceList::query '.InstanceConnectEndpoints[]? | .InstanceConnectEndpointArn' ec2 describe-instance-connect-endpoints
+        awsResourceList::query '.Reservations[]? | .Instances[]? | "instance:" + .InstanceId' ec2 describe-instances
+        awsResourceList::query '.InternetGateways[]? | "internetGateway:" + .InternetGatewayId' ec2 describe-internet-gateways
+        awsResourceList::query '.Ipams[]? | .IpamArn' ec2 describe-ipams
+        awsResourceList::query '.KeyPairs[]? | "keyPair:" + .KeyName' ec2 describe-key-pairs
+        awsResourceList::query '.LaunchTemplates[]? | "launchTemplate:" + .LaunchTemplateId + ":launchTemplateName/" + .LaunchTemplateName' ec2 describe-launch-templates
+        awsResourceList::query '.PrefixLists[]? | select(.OwnerId == env.AWS_RESOURCE_LIST_ACCOUNT_ID) | .PrefixListArn' ec2 describe-managed-prefix-lists
+        awsResourceList::query '.NatGateways[]? | "natGateway:" + .NatGatewayId' ec2 describe-nat-gateways
+        awsResourceList::query '.NetworkAcls[]? | "networkAcl:" + .NetworkAclId' ec2 describe-network-acls
+        awsResourceList::query '.NetworkInterfaces[]? | "networkInterface:" + .NetworkInterfaceId' ec2 describe-network-interfaces
+        awsResourceList::query '.PlacementGroups[]? | "placementGroup:" + .GroupName' ec2 describe-placement-groups
+        awsResourceList::query '.ReservedInstances[]? | "reservedInstance:" + .ReservedInstancesId' ec2 describe-reserved-instances
+        awsResourceList::query '.RouteTables[]? | "routeTable:" + .RouteTableId' ec2 describe-route-tables
+        awsResourceList::query '.SecurityGroups[]? | "securityGroup:" + .GroupId' ec2 describe-security-groups
+        awsResourceList::query '.Snapshots[]? | "snapshot:" + .SnapshotId' ec2 describe-snapshots --owner-ids self
+        awsResourceList::query '.SpotFleetRequestConfigs[]? | "spotFleetRequest:" + .SpotFleetRequestId' ec2 describe-spot-fleet-requests
+        awsResourceList::query '.SpotInstanceRequests[]? | "spotInstanceRequest:" + .SpotInstanceRequestId' ec2 describe-spot-instance-requests
+        awsResourceList::query '.Subnets[]? | "subnet:" + .SubnetId' ec2 describe-subnets
+        awsResourceList::query '.TransitGatewayAttachments[]? | "transitGatewayAttachment:" + .TransitGatewayAttachmentId' ec2 describe-transit-gateway-attachments
+        awsResourceList::query '.TransitGateways[]? | .TransitGatewayArn' ec2 describe-transit-gateways
+        awsResourceList::query '.Volumes[]? | "volume:" + .VolumeId' ec2 describe-volumes
+        awsResourceList::query '.ServiceConfigurations[]? | "vpcEndpointService:" + .ServiceId' ec2 describe-vpc-endpoint-service-configurations
+        awsResourceList::query '.VpcEndpoints[]? | "vpcEndpoint:" + .VpcEndpointId' ec2 describe-vpc-endpoints
+        awsResourceList::query '.VpcPeeringConnections[]? | "vpcPeeringConnection:" + .VpcPeeringConnectionId' ec2 describe-vpc-peering-connections
+        awsResourceList::query '.Vpcs[]? | "vpc:" + .VpcId' ec2 describe-vpcs
+        awsResourceList::query '.VpnConnections[]? | "vpnConnection:" + .VpnConnectionId' ec2 describe-vpn-connections
+        awsResourceList::query '.VpnGateways[]? | "vpnGateway:" + .VpnGatewayId' ec2 describe-vpn-gateways
     fi
 
     # ecr
-    if awsResourceList::regionSupports ecr; then
-        awsResourceList::query '.repositories[] | "registry:" + .registryId + ":registryName/" + .registryName' ecr describe-repositories
+    if awsResourceList::regionSupports api.ecr; then
+        awsResourceList::query '.repositories[]? | .repositoryArn' ecr describe-repositories
     fi
-    
+
     # ecs
     if awsResourceList::regionSupports ecs; then
-        awsResourceList::query '.clusterArns[]' ecs list-clusters
-        awsResourceList::query '.taskDefinitionArns[]' ecs list-task-definitions
+        awsResourceList::query '.clusterArns[]?' ecs list-clusters
+        awsResourceList::job awsResourceList::ecsServices
+        awsResourceList::query '.taskDefinitionArns[]?' ecs list-task-definitions
     fi
-    
+
+    # efs
+    if awsResourceList::regionSupports elasticfilesystem; then
+        awsResourceList::query '.FileSystems[]? | .FileSystemArn' efs describe-file-systems
+    fi
+
+    # eks
+    if awsResourceList::regionSupports eks; then
+        awsResourceList::job awsResourceList::eksClusters
+    fi
+
     # elasticache
     if awsResourceList::regionSupports elasticache; then
-        awsResourceList::query '.CacheClusters[] | "cacheCluster:" + .CacheClusterId' elasticache describe-cache-clusters
-        awsResourceList::query '.CacheSecurityGroups[] | "cacheSecurityGroup:" + .CacheSecurityGroupName' elasticache describe-cache-security-groups
-        awsResourceList::query '.CacheSubnetGroups[] | "cacheSubnetGroup:" + .CacheSubnetGroupName' elasticache describe-cache-subnet-groups
-        awsResourceList::query '.ReplicationGroups[] | "replicationGroup:" + .ReplicationGroupId' elasticache describe-replication-groups
-        awsResourceList::query '.ReservedCacheNodes[] | "reservedCacheNode:" + .ReservedCacheNodeId' elasticache describe-reserved-cache-nodes
+        awsResourceList::query '.CacheClusters[]? | "cacheCluster:" + .CacheClusterId' elasticache describe-cache-clusters
+        awsResourceList::query '.CacheSubnetGroups[]? | "cacheSubnetGroup:" + .CacheSubnetGroupName' elasticache describe-cache-subnet-groups
+        awsResourceList::query '.ReplicationGroups[]? | "replicationGroup:" + .ReplicationGroupId' elasticache describe-replication-groups
+        awsResourceList::query '.ReservedCacheNodes[]? | "reservedCacheNode:" + .ReservedCacheNodeId' elasticache describe-reserved-cache-nodes
+        awsResourceList::query '.ServerlessCaches[]? | .ARN' elasticache describe-serverless-caches
+        awsResourceList::query '.Snapshots[]? | .ARN' elasticache describe-snapshots
     fi
 
     # elasticbeanstalk
     if awsResourceList::regionSupports elasticbeanstalk; then
-        awsResourceList::query '.Applications[] | "application:" + .ApplicationName' elasticbeanstalk describe-applications
-        awsResourceList::query '.Environments[] | "environment:" + .EnvironmentId + ":environmentName/" + .EnvironmentName' elasticbeanstalk describe-environments
+        awsResourceList::query '.Applications[]? | "application:" + .ApplicationName' elasticbeanstalk describe-applications
+        awsResourceList::query '.Environments[]? | "environment:" + .EnvironmentId + ":environmentName/" + .EnvironmentName' elasticbeanstalk describe-environments --no-include-deleted
     fi
 
-    # elastictranscoder
-    if awsResourceList::regionSupports elastictranscoder; then
-        awsResourceList::query '.Pipelines[] | .Arn' elastictranscoder list-pipelines
+    # elb and elbv2
+    if awsResourceList::regionSupports elasticloadbalancing; then
+        awsResourceList::query '.LoadBalancerDescriptions[]? | "loadBalancer:" + .LoadBalancerName' elb describe-load-balancers
+        awsResourceList::query '.LoadBalancers[]? | .LoadBalancerArn' elbv2 describe-load-balancers
+        awsResourceList::query '.TargetGroups[]? | .TargetGroupArn' elbv2 describe-target-groups
     fi
 
-    # elb
-    if awsResourceList::regionSupports elb; then
-        awsResourceList::query '.LoadBalancerDescriptions[] | "loadBalancer:" + .LoadBalancerName' elb describe-load-balancers
+    # emr - only clusters that are starting, running or waiting
+    if awsResourceList::regionSupports elasticmapreduce; then
+        awsResourceList::query '.Clusters[]? | "cluster:" + .Id + ":clusterName/" + .Name' emr list-clusters --active
+        awsResourceList::query '.SecurityConfigurations[]? | "securityConfiguration:" + .Name' emr list-security-configurations
     fi
 
-    # elbv2
-    if awsResourceList::regionSupports elbv2; then
-        awsResourceList::query '.LoadBalancers[] | .LoadBalancerArn' elbv2 describe-load-balancers
-        awsResourceList::query '.TargetGroups[] | .TargetGroupArn' elbv2 describe-target-groups
-    fi
-
-    # emr
-    if awsResourceList::regionSupports emr; then
-        awsResourceList::query '.Clusters[] | "cluster:" + .Id + ":clusterName/" + .Name' emr list-clusters
-        awsResourceList::query '.SecurityConfigurations[] | "securityConfiguration:" + .Name' emr list-security-configurations
-    fi
-
-    # es
-    if awsResourceList::regionSupports es; then
-        awsResourceList::query '.DomainNames[] | "domainName:" + .' es list-domain-names
+    # emr-serverless
+    if awsResourceList::regionSupports emr-serverless; then
+        awsResourceList::query '.applications[]? | .arn' emr-serverless list-applications
     fi
 
     # events
     if awsResourceList::regionSupports events; then
-        awsResourceList::query '.Rules[] | .Arn' events list-rules
+        awsResourceList::job awsResourceList::eventBuses
     fi
 
     # firehose
     if awsResourceList::regionSupports firehose; then
-        awsResourceList::query '.DeliveryStreamNames[] | "deliveryStream:" + .' firehose list-delivery-streams
+        awsResourceList::queryPaged '.DeliveryStreamNames[]? | "deliveryStream:" + .' 'select(.HasMoreDeliveryStreams == true) | .DeliveryStreamNames[-1] // empty' --exclusive-start-delivery-stream-name firehose list-delivery-streams
+    fi
+
+    # fsx
+    if awsResourceList::regionSupports fsx; then
+        awsResourceList::query '.Backups[]? | .ResourceARN' fsx describe-backups
+        awsResourceList::query '.FileSystems[]? | .ResourceARN' fsx describe-file-systems
+        awsResourceList::query '.Volumes[]? | .ResourceARN' fsx describe-volumes
     fi
 
     # gamelift
     if awsResourceList::regionSupports gamelift; then
-        awsResourceList::query '.GameSessionQueues[] | .GameSessionQueueArn' gamelift describe-game-session-queues
-        awsResourceList::query '.Configurations[] | "matchmakingConfiguration:" + .Name' gamelift describe-matchmaking-configurations
-        awsResourceList::query '.RuleSets[] | "ruleSet:" + .RuleSetName' gamelift describe-matchmaking-rule-sets
-        awsResourceList::query '.VpcPeeringConnections[] | "vpcPeeringConnection:" + .VpcPeeringConnectionId' gamelift describe-vpc-peering-connections
-        awsResourceList::query '.Aliases[] | .AliasArn' gamelift list-aliases
-        awsResourceList::query '.Builds[] | "build:" + .BuildId + ":buildName/" + .Name + ":buildVersion/" + .Version' gamelift list-builds
-        awsResourceList::query '.FleetIds[] | "fleet:" + .' gamelift list-fleets
+        awsResourceList::query '.GameSessionQueues[]? | .GameSessionQueueArn' gamelift describe-game-session-queues
+        awsResourceList::query '.Configurations[]? | "matchmakingConfiguration:" + .Name' gamelift describe-matchmaking-configurations
+        awsResourceList::query '.RuleSets[]? | "ruleSet:" + .RuleSetName' gamelift describe-matchmaking-rule-sets
+        awsResourceList::query '.VpcPeeringConnections[]? | "vpcPeeringConnection:" + .VpcPeeringConnectionId' gamelift describe-vpc-peering-connections
+        awsResourceList::query '.Aliases[]? | .AliasArn' gamelift list-aliases
+        awsResourceList::query '.Builds[]? | "build:" + .BuildId + ":buildName/" + .Name + ":buildVersion/" + .Version' gamelift list-builds
+        awsResourceList::query '.FleetIds[]? | "fleet:" + .' gamelift list-fleets
     fi
 
     # glacier
     if awsResourceList::regionSupports glacier; then
-        awsResourceList::query '.VaultList[] | .VaultArn' glacier list-vaults --account-id "$AWS_RESOURCE_LIST_ACCOUNT_ID"
+        awsResourceList::query '.VaultList[]? | .VaultARN' glacier list-vaults --account-id "$AWS_RESOURCE_LIST_ACCOUNT_ID"
     fi
 
     # glue
     if awsResourceList::regionSupports glue; then
-        awsResourceList::query '.Classifiers[] | "classifier:" + .Name' glue get-classifiers
-        awsResourceList::query '.ConnectionList[] | "connection:" + .Name' glue get-connections
-        awsResourceList::query '.Crawlers[] | "crawler:" + .Name' glue get-crawlers
-        awsResourceList::query '.DatabaseList[] | "database:" + .Name' glue get-databases
-        awsResourceList::query '.DevEndpoints[] | "endpoint:" + .Name' glue get-dev-endpoints
-        awsResourceList::query '.Jobs[] | "job:" + .Name' glue get-jobs
-        awsResourceList::query '.Triggers[] | "trigger:" + .Id + ":triggerName/" + .Name' glue get-triggers
+        awsResourceList::query '.Classifiers[]? | "classifier:" + ((.GrokClassifier // .XMLClassifier // .JsonClassifier // .CsvClassifier).Name)' glue get-classifiers
+        awsResourceList::query '.ConnectionList[]? | "connection:" + .Name' glue get-connections
+        awsResourceList::query '.Crawlers[]? | "crawler:" + .Name' glue get-crawlers
+        awsResourceList::query '.DatabaseList[]? | "database:" + .Name' glue get-databases
+        awsResourceList::query '.DevEndpoints[]? | "endpoint:" + .EndpointName' glue get-dev-endpoints
+        awsResourceList::query '.Jobs[]? | "job:" + .Name' glue get-jobs
+        awsResourceList::query '.Triggers[]? | "trigger:" + .Id + ":triggerName/" + .Name' glue get-triggers
     fi
 
     # greengrass
     if awsResourceList::regionSupports greengrass; then
-        awsResourceList::query '.Definitions[] | .Arn' greengrass list-core-definitions
-        awsResourceList::query '.Definitions[] | .Arn' greengrass list-device-definitions
-        awsResourceList::query '.Definitions[] | .Arn' greengrass list-function-definitions
-        awsResourceList::query '.Groups[] | .Arn' greengrass list-groups
-        awsResourceList::query '.Definitions[] | .Arn' greengrass list-logger-definitions
-        awsResourceList::query '.Definitions[] | .Arn' greengrass list-subscription-definitions
-    fi
-
-    # health
-
-    # help
-
-    # iam - not region-specific
-
-    # importexport
-    if awsResourceList::regionSupports importexport; then
-        awsResourceList::query '.Jobs[] | "job:" + .JobId' importexport list-jobs
-    fi
-
-    # inspector
-    if awsResourceList::regionSupports inspector; then
-        awsResourceList::query '.assessmentRunArns[]' inspector list-assessment-runs
-        awsResourceList::query '.assessmentTargetArns[]' inspector list-assessment-targets
-        awsResourceList::query '.assessmentTemplateArns[]' inspector list-assessment-templates
-        awsResourceList::query '.findingArns[]' inspector list-findings
-        awsResourceList::query '.rulesPackageArns[]' inspector list-rules-packages
+        awsResourceList::query '.Definitions[]? | .Arn' greengrass list-core-definitions
+        awsResourceList::query '.Definitions[]? | .Arn' greengrass list-device-definitions
+        awsResourceList::query '.Definitions[]? | .Arn' greengrass list-function-definitions
+        awsResourceList::query '.Groups[]? | .Arn' greengrass list-groups
+        awsResourceList::query '.Definitions[]? | .Arn' greengrass list-logger-definitions
+        awsResourceList::query '.Definitions[]? | .Arn' greengrass list-subscription-definitions
     fi
 
     # iot
     if awsResourceList::regionSupports iot; then
-        awsResourceList::query '.certificates[] | .certificateArn' iot list-ca-certificates
-        awsResourceList::query '.certificates[] | .certificateArn' iot list-certificates
-        awsResourceList::query '.outgoingCertificates[] | .certificateArn' iot list-outgoing-certificates
-        awsResourceList::query '.policies[] | .policyArn' iot list-policies
-        awsResourceList::query '.thingTypes[] | "thingType:" + .thingTypeName' iot list-thing-types
-        awsResourceList::query '.things[] | "thing:" + .thingName' iot list-things
-        awsResourceList::query '.rules[] | .ruleArn' iot list-topic-rules
+        awsResourceList::query '.certificates[]? | .certificateArn' iot list-ca-certificates
+        awsResourceList::query '.certificates[]? | .certificateArn' iot list-certificates
+        awsResourceList::query '.outgoingCertificates[]? | .certificateArn' iot list-outgoing-certificates
+        awsResourceList::query '.policies[]? | .policyArn' iot list-policies
+        awsResourceList::query '.thingTypes[]? | .thingTypeArn' iot list-thing-types
+        awsResourceList::query '.things[]? | .thingArn' iot list-things
+        awsResourceList::query '.rules[]? | .ruleArn' iot list-topic-rules
     fi
 
-    # iot-data
+    # kafka
+    if awsResourceList::regionSupports kafka; then
+        awsResourceList::query '.ClusterInfoList[]? | .ClusterArn' kafka list-clusters-v2
+    fi
 
     # kinesis
     if awsResourceList::regionSupports kinesis; then
-        awsResourceList::query '.StreamNames[] | "stream:" + .' kinesis list-streams
+        awsResourceList::query '.StreamNames[]? | "stream:" + .' kinesis list-streams
     fi
 
-    # kinesisanalytics
+    # kinesisanalyticsv2 - Managed Service for Apache Flink
     if awsResourceList::regionSupports kinesisanalytics; then
-        awsResourceList::query '.ApplicationSummaries[] | .ApplicationARN' kinesisanalytics list-applications
+        awsResourceList::query '.ApplicationSummaries[]? | .ApplicationARN' kinesisanalyticsv2 list-applications
     fi
 
     # kms
     if awsResourceList::regionSupports kms; then
-        awsResourceList::query '.Aliases[] | .AliasArn' kms list-aliases
-        awsResourceList::query '.Keys[] | .KeyArn' kms list-keys
+        awsResourceList::job awsResourceList::kmsKeys
     fi
 
     # lambda
     if awsResourceList::regionSupports lambda; then
-        awsResourceList::query '.Functions[] | .FunctionArn' lambda list-functions
+        awsResourceList::query '.Functions[]? | .FunctionArn' lambda list-functions
     fi
 
-    # lex-models
-    if awsResourceList::regionSupports lex-models; then
-        awsResourceList::query '.bots[] | "bot:" + .name' lex-models get-bots
-        awsResourceList::query '.intents[] | "intent:" + .name' lex-models get-intents
-        awsResourceList::query '.slotTypes[] | "slotType:" + .name' lex-models get-slot-types
+    # lexv2-models
+    if awsResourceList::regionSupports models-v2-lex; then
+        awsResourceList::queryPaged '.botSummaries[]? | "bot:" + .botId + ":botName/" + .botName' '.nextToken // empty' --next-token lexv2-models list-bots
     fi
-
-    # lex-runtime
 
     # lightsail
     if awsResourceList::regionSupports lightsail; then
-        awsResourceList::query '.activeNames[] | "active:" + .' lightsail get-active-names
-        awsResourceList::query '.domains[] | .arn' lightsail get-domains
-        awsResourceList::query '.instances[] | .arn' lightsail get-instances
-        awsResourceList::query '.keyPairs[] | .arn' lightsail get-key-pairs
-        awsResourceList::query '.operations[] | "operation:" + .id + ":operationName/" + .resourceName' lightsail get-operations
-        awsResourceList::query '.staticIps[] | .arn' lightsail get-static-ips
+        awsResourceList::query '.activeNames[]? | "active:" + .' lightsail get-active-names
+        awsResourceList::queryPaged '.buckets[]? | .arn' '.nextPageToken // empty' --page-token lightsail get-buckets
+        awsResourceList::query '.containerServices[]? | .arn' lightsail get-container-services
+        awsResourceList::query '.disks[]? | .arn' lightsail get-disks
+        awsResourceList::query '.domains[]? | .arn' lightsail get-domains
+        awsResourceList::query '.instances[]? | .arn' lightsail get-instances
+        awsResourceList::query '.keyPairs[]? | .arn' lightsail get-key-pairs
+        awsResourceList::query '.loadBalancers[]? | .arn' lightsail get-load-balancers
+        awsResourceList::query '.operations[]? | "operation:" + .id + ":operationName/" + .resourceName' lightsail get-operations
+        awsResourceList::query '.relationalDatabases[]? | .arn' lightsail get-relational-databases
+        awsResourceList::query '.staticIps[]? | .arn' lightsail get-static-ips
     fi
 
     # logs
     if awsResourceList::regionSupports logs; then
-        awsResourceList::query '.destinations[] | .arn' logs describe-destinations
-        awsResourceList::query '.exportTasks[] | "exportTask:" + .taskId + ":exportTaskName/" + .taskName' logs describe-export-tasks
-        awsResourceList::query '.logGroups[] | .arn' logs describe-log-groups
-        awsResourceList::query '.metricFilters[] | "metricFilter:" + .filterName' logs describe-metric-filters
-        awsResourceList::query '.resourcePolicies[] | "resourcePolicy:" + .policyName' logs describe-resource-policies
+        awsResourceList::query '.destinations[]? | .arn' logs describe-destinations
+        awsResourceList::query '.exportTasks[]? | "exportTask:" + .taskId + ":exportTaskName/" + .taskName' logs describe-export-tasks
+        awsResourceList::query '.logGroups[]? | .arn' logs describe-log-groups
+        awsResourceList::query '.metricFilters[]? | "metricFilter:" + .filterName' logs describe-metric-filters
+        awsResourceList::query '.resourcePolicies[]? | "resourcePolicy:" + .policyName' logs describe-resource-policies
     fi
 
     # machinelearning
     if awsResourceList::regionSupports machinelearning; then
-        awsResourceList::query '.Results[] | "batchPrediction:" + .BatchPredictionId' machinelearning describe-batch-predictions
-        awsResourceList::query '.Results[] | "dataSource:" + .DataSourceId' machinelearning describe-data-sources
-        awsResourceList::query '.Results[] | "evaluation:" + .EvaluationId' machinelearning describe-evaluations
-        awsResourceList::query '.Results[] | "mlModel:" + .MLModelId' machinelearning describe-ml-models
+        awsResourceList::query '.Results[]? | "batchPrediction:" + .BatchPredictionId' machinelearning describe-batch-predictions
+        awsResourceList::query '.Results[]? | "dataSource:" + .DataSourceId' machinelearning describe-data-sources
+        awsResourceList::query '.Results[]? | "evaluation:" + .EvaluationId' machinelearning describe-evaluations
+        awsResourceList::query '.Results[]? | "mlModel:" + .MLModelId' machinelearning describe-ml-models
     fi
 
-    # marketplace-entitlement
-
-    # marketplacecommerceanalytics
-
-    # meteringmarketplace
+    # memorydb
+    if awsResourceList::regionSupports memory-db; then
+        awsResourceList::query '.Clusters[]? | .ARN' memorydb describe-clusters
+    fi
 
     # mgh
     if awsResourceList::regionSupports mgh; then
-        awsResourceList::query '.MigrationTaskSummaryList[] | "migrationTask:" + .MigrationTaskName' mgh list-migration-tasks
-        awsResourceList::query '.ProgressUpdateStreamSummaryList[] | "progressUpdateStream:" + .ProgressUpdateStreamName' mgh list-progress-update-streams
+        awsResourceList::query '.MigrationTaskSummaryList[]? | "migrationTask:" + .MigrationTaskName' mgh list-migration-tasks
+        awsResourceList::query '.ProgressUpdateStreamSummaryList[]? | "progressUpdateStream:" + .ProgressUpdateStreamName' mgh list-progress-update-streams
     fi
 
-    # mobile
-    if awsResourceList::regionSupports mobile; then
-        awsResourceList::query '.bundleList[] | "bundle:" + .bundleId' mobile list-bundles
-        awsResourceList::query '.projects[] | "project:" + .projectId + ":projectName/" + .name' mobile list-projects
+    # mq
+    if awsResourceList::regionSupports mq; then
+        awsResourceList::query '.BrokerSummaries[]? | .BrokerArn' mq list-brokers
     fi
 
     # mturk
-    if awsResourceList::regionSupports mturk; then
-        awsResourceList::query '.HITs[] | "hit:" + .HITId + ":hitTitle/" + .Title' mturk list-hits
-        awsResourceList::query '.QualificationRequests[] | "qualificationRequest:" + .QualificationRequestId' mturk list-qualification-requests
+    if awsResourceList::regionSupports mturk-requester; then
+        awsResourceList::query '.HITs[]? | "hit:" + .HITId + ":hitTitle/" + .Title' mturk list-hits
+        awsResourceList::query '.QualificationRequests[]? | "qualificationRequest:" + .QualificationRequestId' mturk list-qualification-requests
     fi
 
-    # opsworks
-    if awsResourceList::regionSupports opsworks; then
-        awsResourceList::query '.Stacks[] | "stack:" + .StackId' opsworks describe-stacks
+    # mwaa
+    if awsResourceList::regionSupports airflow; then
+        awsResourceList::query '.Environments[]? | "environment:" + .' mwaa list-environments
     fi
 
-    # opsworks-cm
-    if awsResourceList::regionSupports opsworks-cm; then
-        awsResourceList::query '.Backups[] | .BackupArn' opsworks-cm describe-backups
-        awsResourceList::query '.Servers[] | .ServerArn' opsworks-cm describe-servers
+    # network-firewall
+    if awsResourceList::regionSupports network-firewall; then
+        awsResourceList::query '.Firewalls[]? | .FirewallArn' network-firewall list-firewalls
     fi
 
-    # organizations
+    # opensearch
+    if awsResourceList::regionSupports es; then
+        awsResourceList::query '.DomainNames[]? | "domain:" + .DomainName' opensearch list-domain-names
+    fi
+
+    # opensearchserverless
+    if awsResourceList::regionSupports aoss; then
+        awsResourceList::queryPaged '.collectionSummaries[]? | .arn' '.nextToken // empty' --next-token opensearchserverless list-collections
+    fi
 
     # pinpoint
     if awsResourceList::regionSupports pinpoint; then
-        awsResourceList::query '.ApplicationsResponse.Item[] | "app:" + .Id + ":appName/" + .Name' pinpoint get-apps
+        awsResourceList::query '.ApplicationsResponse.Item[]? | .Arn // ("app:" + .Id + ":appName/" + .Name)' pinpoint get-apps
     fi
 
-    # polly
-
-    # rds
+    # rds - also lists Aurora, DocumentDB and Neptune
     if awsResourceList::regionSupports rds; then
-        awsResourceList::query '.DBClusterParameterGroups[] | .DBClusterParameterGroupArn' rds describe-db-cluster-parameter-groups
-        awsResourceList::query '.DBClusterSnapshots[] | .DBClusterSnapshotArn' rds describe-db-cluster-snapshots
-        awsResourceList::query '.DBClusters[] | .DBClusterArn' rds describe-db-clusters
-        awsResourceList::query '.DBInstances[] | .DBInstanceArn' rds describe-db-instances
-        awsResourceList::query '.DBSecurityGroups[] | .DBSecurityGroupArn' rds describe-db-security-groups
-        awsResourceList::query '.DBSnapshots[] | .DBSnapshotArn' rds describe-db-snapshots
-        awsResourceList::query '.DBSubnetGroups[] | .DBSubnetGroupArn' rds describe-db-subnet-groups
-        awsResourceList::query '.ReservedDBInstances[] | .ReservedDBInstanceId' rds describe-reserved-db-instances
+        awsResourceList::query '.DBClusterParameterGroups[]? | .DBClusterParameterGroupArn' rds describe-db-cluster-parameter-groups
+        awsResourceList::query '.DBClusterSnapshots[]? | .DBClusterSnapshotArn' rds describe-db-cluster-snapshots
+        awsResourceList::query '.DBClusters[]? | .DBClusterArn' rds describe-db-clusters
+        awsResourceList::query '.DBInstances[]? | .DBInstanceArn' rds describe-db-instances
+        awsResourceList::query '.DBProxies[]? | .DBProxyArn' rds describe-db-proxies
+        awsResourceList::query '.DBSnapshots[]? | .DBSnapshotArn' rds describe-db-snapshots
+        awsResourceList::query '.DBSubnetGroups[]? | .DBSubnetGroupArn' rds describe-db-subnet-groups
+        awsResourceList::query '.ReservedDBInstances[]? | .ReservedDBInstanceArn' rds describe-reserved-db-instances
     fi
 
     # redshift
     if awsResourceList::regionSupports redshift; then
-        awsResourceList::query '.ParameterGroups[] | "parameterGroup:" + .ParameterGroupName' redshift describe-cluster-parameter-groups
-        awsResourceList::query '.ClusterSecurityGroups[] | "clusterSecurityGroup:" + .ClusterSecurityGroupName' redshift describe-cluster-security-groups
-        awsResourceList::query '.Snapshots[] | "snapshot:" + .SnapshotIdentifier' redshift describe-cluster-snapshots
-        awsResourceList::query '.ClusterSubnetGroups[] | "subnetGroup:" + .ClusterSubnetGroupName' redshift describe-cluster-subnet-groups
-        awsResourceList::query '.Clusters[] | "cluster:" + .ClusterIdentifier' redshift describe-clusters
-        awsResourceList::query '.HsmClientCertificates[] | "hsmClientCertificate:" + .HsmClientCertificateIdentifier' redshift describe-hsm-client-certificates
-        awsResourceList::query '.HsmConfigurations[] | "hsmConfiguration:" + .HsmConfigurationIdentifier' redshift describe-hsm-configurations
-        awsResourceList::query '.ReservedNodes[] | "reservedNode:" + .ReservedNodeId' redshift describe-reserved-nodes
-        awsResourceList::query '.SnapshotCopyGrants[] | "snapshotCopyGrant:" + .SnapshotCopyGrantName' redshift describe-snapshot-copy-grants
+        awsResourceList::query '.ParameterGroups[]? | "parameterGroup:" + .ParameterGroupName' redshift describe-cluster-parameter-groups
+        awsResourceList::query '.Snapshots[]? | "snapshot:" + .SnapshotIdentifier' redshift describe-cluster-snapshots
+        awsResourceList::query '.ClusterSubnetGroups[]? | "subnetGroup:" + .ClusterSubnetGroupName' redshift describe-cluster-subnet-groups
+        awsResourceList::query '.Clusters[]? | "cluster:" + .ClusterIdentifier' redshift describe-clusters
+        awsResourceList::query '.HsmClientCertificates[]? | "hsmClientCertificate:" + .HsmClientCertificateIdentifier' redshift describe-hsm-client-certificates
+        awsResourceList::query '.HsmConfigurations[]? | "hsmConfiguration:" + .HsmConfigurationIdentifier' redshift describe-hsm-configurations
+        awsResourceList::query '.ReservedNodes[]? | "reservedNode:" + .ReservedNodeId' redshift describe-reserved-nodes
+        awsResourceList::query '.SnapshotCopyGrants[]? | "snapshotCopyGrant:" + .SnapshotCopyGrantName' redshift describe-snapshot-copy-grants
+    fi
+
+    # redshift-serverless
+    if awsResourceList::regionSupports redshift-serverless; then
+        awsResourceList::query '.namespaces[]? | .namespaceArn' redshift-serverless list-namespaces
+        awsResourceList::query '.workgroups[]? | .workgroupArn' redshift-serverless list-workgroups
     fi
 
     # rekognition
     if awsResourceList::regionSupports rekognition; then
-        awsResourceList::query '.CollectionIds[] | "collection:" + .' rekognition list-collections
+        awsResourceList::query '.CollectionIds[]? | "collection:" + .' rekognition list-collections
     fi
 
-    # resourcegroupstaggingapi
-
-    # route53
-    if awsResourceList::regionSupports route53; then
-        awsResourceList::query '.HealthChecks[] | "healthCheck:" + .Id' route53 list-health-checks
-        awsResourceList::query '.HostedZones[] | "hostedZone:" + .Id + ":hostedZoneName/" + .Name' route53 list-hosted-zones
-        awsResourceList::query '.QueryLoggingConfigs[] | "queryLoggingConfig:" + .Id' route53 list-query-logging-configs
-        awsResourceList::query '.DelegationSets[] | "delegationSet:" + .Id' route53 list-reusable-delegation-sets
-        awsResourceList::query '.TrafficPolicySummaries[] | "trafficPolicy:" + .Id + ":trafficPolicyName/" + .Name' route53 list-traffic-policies
-        awsResourceList::query '.TrafficPolicyInstances[] | "trafficPolicyInstance:" + .Id + ":trafficPolicyName/" + .Name' route53 list-traffic-policy-instances
+    # route53resolver
+    if awsResourceList::regionSupports route53resolver; then
+        awsResourceList::query '.ResolverEndpoints[]? | .Arn' route53resolver list-resolver-endpoints
     fi
 
-    # route53domains
-    if awsResourceList::regionSupports route53domains; then
-        awsResourceList::query '.Domains[] | "domain:" + .DomainName' route53domains list-domains
-        awsResourceList::query '.Operations[] | "operation:" + .OperationId' route53domains list-operations
+    # sagemaker
+    if awsResourceList::regionSupports api.sagemaker; then
+        awsResourceList::query '.Domains[]? | .DomainArn' sagemaker list-domains
+        awsResourceList::query '.Endpoints[]? | .EndpointArn' sagemaker list-endpoints
+        awsResourceList::query '.NotebookInstances[]? | .NotebookInstanceArn' sagemaker list-notebook-instances
     fi
 
-    # s3 - Not really region-specific
+    # scheduler - EventBridge Scheduler
+    if awsResourceList::regionSupports scheduler; then
+        awsResourceList::query '.Schedules[]? | .Arn' scheduler list-schedules
+    fi
 
-    # s3api - Not really region specific
-
-    # sdb (preview)
-    #     awsResourceList::query '.DomainNames[] | "domain:" + .' sdb list-domains
-    # fi
+    # secretsmanager
+    if awsResourceList::regionSupports secretsmanager; then
+        awsResourceList::query '.SecretList[]? | .ARN' secretsmanager list-secrets
+    fi
 
     # servicecatalog
     if awsResourceList::regionSupports servicecatalog; then
-        awsResourceList::query '.PortfolioDetails[] | .ARN' servicecatalog list-accepted-portfolio-shares
-        awsResourceList::query '.PortfolioDetails[] | .ARN' servicecatalog list-portfolios
+        awsResourceList::query '.PortfolioDetails[]? | .ARN' servicecatalog list-accepted-portfolio-shares
+        awsResourceList::query '.PortfolioDetails[]? | .ARN' servicecatalog list-portfolios
     fi
 
     # ses
-    if awsResourceList::regionSupports ses; then
-        awsResourceList::query '.Rules[] | "rule:" + .Name' ses describe-active-receipt-rule-set
-        awsResourceList::query '.ConfigurationSets[] | "configurationSet:" + .Name' ses list-configuration-sets
-        awsResourceList::query '.Identities[] | "identity:" + .' ses list-identities
-        awsResourceList::query '.Filters[] | "filter:" + .Name' ses list-receipt-filters
-        awsResourceList::query '.RuleSets[] | "ruleSet:" + .Name' ses list-receipt-rule-sets
+    if awsResourceList::regionSupports email; then
+        awsResourceList::query '.Rules[]? | "rule:" + .Name' ses describe-active-receipt-rule-set
+        awsResourceList::query '.ConfigurationSets[]? | "configurationSet:" + .Name' ses list-configuration-sets
+        awsResourceList::query '.Identities[]? | "identity:" + .' ses list-identities
+        awsResourceList::query '.Filters[]? | "filter:" + .Name' ses list-receipt-filters
+        awsResourceList::query '.RuleSets[]? | "ruleSet:" + .Name' ses list-receipt-rule-sets
     fi
-
-    # shield
-    if awsResourceList::regionSupports shield; then
-        awsResourceList::query '.Protections[] | "protection:" + .Id + ":protectionName/" + .Name' shield list-protections
-    fi
-
-    # sms
 
     # snowball
     if awsResourceList::regionSupports snowball; then
-        awsResourceList::query '.Addresses[] | "address:" + .AddressId' snowball describe-addresses
-        awsResourceList::query '.ClusterListEntries[] | "clusterList:" + .ClusterId' snowball list-clusters
-        awsResourceList::query '.JobListEntries[] | "jobList:" + .jobId' snowball list-jobs
+        awsResourceList::query '.Addresses[]? | "address:" + .AddressId' snowball describe-addresses
+        awsResourceList::query '.ClusterListEntries[]? | "clusterList:" + .ClusterId' snowball list-clusters
+        awsResourceList::query '.JobListEntries[]? | "jobList:" + .JobId' snowball list-jobs
     fi
 
-    # sns
+    # sns - subscriptions waiting for confirmation are left out
     if awsResourceList::regionSupports sns; then
-        awsResourceList::query '.Subscriptions[] | .SubscriptionArn' sns list-subscriptions
+        awsResourceList::query '.Subscriptions[]? | select(.SubscriptionArn | startswith("arn:")) | .SubscriptionArn' sns list-subscriptions
+        awsResourceList::query '.Topics[]? | .TopicArn' sns list-topics
     fi
 
     # sqs
     if awsResourceList::regionSupports sqs; then
-        awsResourceList::query '.QueueUrls[] | "queue:" + .' sqs list-queues
+        awsResourceList::query '.QueueUrls[]? | "queue:" + .' sqs list-queues
     fi
 
     # ssm
     if awsResourceList::regionSupports ssm; then
-        awsResourceList::query '.ActivationList[] | "activation:" + .ActivationId' ssm describe-activations
-        awsResourceList::query '.InstanceInformationList[] | "instance:" + .InstanceId' ssm describe-instance-information
-        awsResourceList::query '.WindowIdentities[] | "windowIdentity:" + .WindowId + ":windowIdentityName/" + .Name' ssm describe-maintenance-windows
-        awsResourceList::query '.Mappings[] | "patchGroup:" + .PatchGroup' ssm describe-patch-groups
-        awsResourceList::query '.Associations[] | "association:" + .AssociationId' ssm list-associations
-        awsResourceList::query '.Commands[] | "command:" + .CommandId' ssm list-commands
-        awsResourceList::query '.ResourceDataSyncItems[] | "dataSync:" + .Name' ssm list-resource-data-sync
+        awsResourceList::query '.ActivationList[]? | "activation:" + .ActivationId' ssm describe-activations
+        awsResourceList::query '.InstanceInformationList[]? | "instance:" + .InstanceId' ssm describe-instance-information
+        awsResourceList::query '.WindowIdentities[]? | "windowIdentity:" + .WindowId + ":windowIdentityName/" + .Name' ssm describe-maintenance-windows
+        awsResourceList::query '.Mappings[]? | "patchGroup:" + .PatchGroup' ssm describe-patch-groups
+        awsResourceList::query '.Associations[]? | "association:" + .AssociationId' ssm list-associations
+        awsResourceList::query '.Commands[]? | "command:" + .CommandId' ssm list-commands
+        awsResourceList::query '.ResourceDataSyncItems[]? | "dataSync:" + .SyncName' ssm list-resource-data-sync
     fi
 
     # stepfunctions
-    if awsResourceList::regionSupports stepfunctions; then
-        awsResourceList::query '.activities[] | .activityArn' stepfunctions list-activities
-        awsResourceList::query '.stateMachines[] | .stateMachineArn' stepfunctions list-state-machines
+    if awsResourceList::regionSupports states; then
+        awsResourceList::query '.activities[]? | .activityArn' stepfunctions list-activities
+        awsResourceList::query '.stateMachines[]? | .stateMachineArn' stepfunctions list-state-machines
     fi
 
     # storagegateway
     if awsResourceList::regionSupports storagegateway; then
-        awsResourceList::query '.TapeArchives[] | .TapeARN' storagegateway describe-tape-archives
-        awsResourceList::query '.FileShareInfoList[] | .FileShareARN' storagegateway list-file-shares
-        awsResourceList::query '.Gateways[] | .GatewayARN' storagegateway list-gateways
-        awsResourceList::query '.TapeInfos[] | .TapeARN' storagegateway list-tapes
-        awsResourceList::query '.VolumeInfos[] | .VolumeARN' storagegateway list-volumes
+        awsResourceList::query '.TapeArchives[]? | .TapeARN' storagegateway describe-tape-archives
+        awsResourceList::query '.FileShareInfoList[]? | .FileShareARN' storagegateway list-file-shares
+        awsResourceList::query '.Gateways[]? | .GatewayARN' storagegateway list-gateways
+        awsResourceList::query '.TapeInfos[]? | .TapeARN' storagegateway list-tapes
+        awsResourceList::query '.VolumeInfos[]? | .VolumeARN' storagegateway list-volumes
     fi
-
-    # sts
-
-    # support
 
     # swf
     if awsResourceList::regionSupports swf; then
-        awsResourceList::query '.domainInfos[] | "domain:" + .name' swf list-domains --registration-status REGISTERED
+        awsResourceList::query '.domainInfos[]? | "domain:" + .name' swf list-domains --registration-status REGISTERED
     fi
 
-    # waf
-    if awsResourceList::regionSupports waf; then
-        awsResourceList::query '.ByteMatchSets[] | "byteMatchSet:" + .ByteMatchSetId + ":byteMatchSetName/" + .Name' waf list-byte-match-sets
-        awsResourceList::query '.IPSets[] | "ipSet:" + .IPSetId + ":ipSetName/" + .Name' waf list-ip-sets
-        awsResourceList::query '.Rules[] | "rule:" + .RuleId + ":ruleName/" + .Name' waf list-rules
-        awsResourceList::query '.SizeConstraintSets[] | "sizeConstraintSet:" + .SizeConstraintSetId + ":sizeConstraintSetName/" + .Name' waf list-size-constraint-sets
-        awsResourceList::query '.SqlInjectionMatchSets[] | "sqlInjectionMatchSet:" + .SqlInjectionMatchSetId + ":sqlInjectionMatchSetName/" + .Name' waf list-sql-injection-match-sets
-        awsResourceList::query '.WebACLs[] | "webAcl:" + .WebACLId + ":webAclName/" + .Name' waf list-web-acls
-        awsResourceList::query '.XssMatchSets[] | "xssMatchSet:" + .XssMatchSetId + ":xssMatchSetName/" + .Name' waf list-xss-match-sets
+    # transfer
+    if awsResourceList::regionSupports transfer; then
+        awsResourceList::query '.Servers[]? | .Arn' transfer list-servers
     fi
 
-    # waf-regional
-    if awsResourceList::regionSupports waf-regional; then
-        awsResourceList::query '.ByteMatchSets[] | "byteMatchSet:" + .ByteMatchSetId + ":byteMatchSetName/" + .Name' waf-regional list-byte-match-sets
-        awsResourceList::query '.IPSets[] | "ipSet:" + .IPSetId + ":ipSetName/" + .Name' waf-regional list-ip-sets
-        awsResourceList::query '.Rules[] | "rule:" + .RuleId + ":ruleName/" + .Name' waf-regional list-rules
-        awsResourceList::query '.SizeConstraintSets[] | "sizeConstraintSet:" + .SizeConstraintSetId + ":sizeConstraintSetName/" + .Name' waf-regional list-size-constraint-sets
-        awsResourceList::query '.SqlInjectionMatchSets[] | "sqlInjectionMatchSet:" + .SqlInjectionMatchSetId + ":sqlInjectionMatchSetName/" + .Name' waf-regional list-sql-injection-match-sets
-        awsResourceList::query '.WebACLs[] | "webAcl:" + .WebACLId + ":webAclName/" + .Name' waf-regional list-web-acls
-        awsResourceList::query '.XssMatchSets[] | "xssMatchSet:" + .XssMatchSetId + ":xssMatchSetName/" + .Name' waf-regional list-xss-match-sets
+    # wafv2
+    if awsResourceList::regionSupports wafv2; then
+        awsResourceList::queryPaged '.RuleGroups[]? | .ARN' '.NextMarker // empty' --next-marker wafv2 list-rule-groups --scope REGIONAL
+        awsResourceList::queryPaged '.WebACLs[]? | .ARN' '.NextMarker // empty' --next-marker wafv2 list-web-acls --scope REGIONAL
     fi
-
-    # workdocs
 
     # workspaces
     if awsResourceList::regionSupports workspaces; then
-        awsResourceList::query '.Bundles[] | "bundle:" + .BundleId + ":bundleName/" + .Name' workspaces describe-workspace-bundles
-        awsResourceList::query '.Directories[] | "directory:" + .DirectoryId + ":directoryName/" + .DirectoryName' workspaces describe-workspace-directories
-        awsResourceList::query '.Workspaces[] | "workspace:" + .WorkspaceId + ":username/" + .UserName' workspaces describe-workspaces
+        awsResourceList::query '.Bundles[]? | "bundle:" + .BundleId + ":bundleName/" + .Name' workspaces describe-workspace-bundles
+        awsResourceList::query '.Directories[]? | "directory:" + .DirectoryId + ":directoryName/" + .DirectoryName' workspaces describe-workspace-directories
+        awsResourceList::query '.Workspaces[]? | "workspace:" + .WorkspaceId + ":username/" + .UserName' workspaces describe-workspaces
     fi
-
-    # xray
 }
 
 
@@ -5653,40 +6022,48 @@ awsResourceList::scanRegion() {
 # Returns nothing.
 awsResourceList::setCredentials() {
     local json
-    
+
     json="$1"
     AWS_ACCESS_KEY_ID=$(jq -r .Credentials.AccessKeyId <<< "$json")
     AWS_SECRET_ACCESS_KEY=$(jq -r .Credentials.SecretAccessKey <<< "$json")
     AWS_SESSION_TOKEN=$(jq -r '.Credentials.SessionToken // ""' <<< "$json")
     export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+
+    # A profile would be used instead of the new credentials.
+    unset AWS_PROFILE AWS_DEFAULT_PROFILE
 }
 
 
-# Show basic account information as a header. Sets account information into
-# the environment.
+# Show basic account information as a header.
 #
-# $1 - Account ID, found earlier
-# $2 - Regions to scan, tab separated
+# $1 - Regions to scan, tab separated
 #
 # Example
 #
-#   awsResourceList::showAccountInformation "123456789012" "eu-west-1 us-east-1"
+#   awsResourceList::showAccountInformation "eu-west-1 us-east-1"
 #
 # Returns nothing.
 awsResourceList::showAccountInformation() {
-    local accountId
+    local alias
 
-    accountId=$(awsResourceList::awsJq '.Account' sts get-caller-identity)
-    AWS_RESOURCE_LIST_ACCOUNT_ID=$accountId
-    export AWS_RESOURCE_LIST_ACCOUNT_ID
-    printf "Account ID:\t%s\n" "$accountId"
-    printf "Alias:\t%s\n" "$(awsResourceList::awsJq '.AccountAliases[0] // ""' iam list-account-aliases)"
-    printf "Regions:\t%s\n" "${2//$'\t'/,}"
+    alias=$(awsResourceList::awsJq '.AccountAliases[0] // ""' iam list-account-aliases --region us-east-1 2> /dev/null || :)
+    printf "Account ID:\t%s\n" "$AWS_RESOURCE_LIST_ACCOUNT_ID"
+    printf "Alias:\t%s\n" "$alias"
+    printf "Regions:\t%s\n" "${1//$'\t'/,}"
 }
 
 
-AWS_RESOURCE_LIST_ORIGINAL_COMMAND="$(cd "${BASH_SOURCE[0]%/*}" || exit 1; pwd)/${BASH_SOURCE[0]##*/}"
+if [[ "${BASH_SOURCE[0]}" == */* ]]; then
+    AWS_RESOURCE_LIST_ORIGINAL_COMMAND="$(cd "${BASH_SOURCE[0]%/*}" && pwd)/${BASH_SOURCE[0]##*/}"
+else
+    AWS_RESOURCE_LIST_ORIGINAL_COMMAND="$PWD/${BASH_SOURCE[0]}"
+fi
 
 if ! sourced::isSourced; then
+    # Errors inside are reported by strict mode. A plain exit status, such as
+    # from a bad option, should not also print a stack trace.
+    set +eE
+    trap - ERR
     aws-resource-list "$@"
+    exit $?
 fi
