@@ -24,13 +24,13 @@
 #     source: https://github.com/bpm-rocks/strict/archive/refs/tags/2.0.0.tar.gz
 #     sha256: cf31678a7e5f89c1dfb1e7cedb5af9174966318ed16e047f1efc0afab6a8e40a
 #
-#   string 3.0.0
-#     source: https://github.com/bpm-rocks/string/archive/refs/tags/3.0.0.tar.gz
-#     sha256: 6ccd7a62432336cfc1978aa09484c913b6d1fc6089639340d373e3c05ed3fbdd
+#   string 3.0.1
+#     source: https://github.com/bpm-rocks/string/archive/refs/tags/3.0.1.tar.gz
+#     sha256: d597ae7fda6a35888fb19be729809d97283f5af723e9668d789a9d8d2cea9b73
 #
-#   parallel 2.0.1
-#     source: https://github.com/bpm-rocks/parallel/archive/refs/tags/2.0.1.tar.gz
-#     sha256: e0137a12e45635583a4e702bfd8b783abaca1bff35c98cbdce0260affb4330b1
+#   parallel 2.0.2
+#     source: https://github.com/bpm-rocks/parallel/archive/refs/tags/2.0.2.tar.gz
+#     sha256: 593e09c363e230566568d39b832ab51ed73b770119dbc09668ce7d1e84b8098c
 
 #/ AWS Resource List
 #/
@@ -1233,7 +1233,7 @@ strict::run() {
 
 # --- bpm bundle: end of bundled libraries ---
 
-# --- bpm bundle: string 3.0.0, libstring ---
+# --- bpm bundle: string 3.0.1, libstring ---
 #!/usr/bin/env bash
 # String manipulation functions. This file only defines functions; it needs the
 # assign library, which is listed in bpm.ini. `bpm::include string` and
@@ -1396,10 +1396,10 @@ string::split() {
 #
 # Returns nothing.
 string::toHex() {
-    local fixed hex IFS LC_CTYPE pattern probe
+    local fixed hex IFS LC_ALL pattern probe
 
     IFS=$' \n' # Work around crazy array slicing bug before bash 4.0-rc1.
-    LC_CTYPE=C
+    LC_ALL=C # LC_ALL overrides LC_CTYPE, so set LC_ALL to work byte by byte.
     hex=
 
     if [[ -n "$2" ]]; then
@@ -1611,7 +1611,7 @@ string::trimStrings() {
 
 # --- bpm bundle: end of bundled libraries ---
 
-# --- bpm bundle: parallel 2.0.1, libparallel ---
+# --- bpm bundle: parallel 2.0.2, libparallel ---
 #!/usr/bin/env bash
 #
 # Run jobs in parallel. Needs assign; bpm loads it first (see bpm.ini).
@@ -1738,7 +1738,27 @@ parallel::finish() {
         return 1
     fi
 
-    local "$1" && assign::array "$1" "${@:3}" && return "$2"
+    local "$1" && parallel::assignStatusList "$@" && return "$2"
+}
+
+
+# Private: Assigns the status codes to the destination for
+# `parallel::finish`. Slicing the parameters with "${@:3}" joins them into
+# one word in Bash 3.2 when IFS does not contain a space, so they are
+# shifted off instead. No local variables are used because they would hide
+# the caller's variables.
+#
+# $1   - Destination variable name, already checked.
+# $2   - Number of failures, ignored.
+# $3-@ - Status codes.
+#
+# Returns nothing.
+parallel::assignStatusList() {
+    unset -v "$1"
+
+    # The name is expanded now; "shift" and "$@" run inside eval, so this
+    # becomes: shift 2; NAME=("$@")
+    eval "shift 2; $1=(\"\$@\")"
 }
 
 
